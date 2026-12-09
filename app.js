@@ -961,6 +961,7 @@ function renderRecent() {
       </div>
     </div>`;
   }).join('');
+  renderWeeklyAutoExpiredBanner();
 }
 
 // ===== Talent Summary =====
@@ -2416,6 +2417,7 @@ function renderSalesAttackToDo() {
       </div>
     </div>`;
   }).join('');
+  renderWeeklyAutoExpiredBanner();
 }
 
 function renderSalesAttackKanban() {
@@ -2984,6 +2986,7 @@ function renderSurveyList() {
       </div>
     </div>`;
   }).join('');
+  renderWeeklyAutoExpiredBanner();
 }
 
 function openSurveyDetail(id) {
@@ -3838,6 +3841,7 @@ function processAutoExpiredAuditions() {
 
 async function syncAutoExpiredToSheet(items) {
   autoExpireSyncState = { total: items.length, done: 0, failed: 0, syncing: true };
+  renderWeeklyAutoExpiredBanner();
   for (const item of items) {
     try {
       const res = await postGasUpdate(item);
@@ -3847,9 +3851,72 @@ async function syncAutoExpiredToSheet(items) {
       autoExpireSyncState.failed++;
     }
     autoExpireSyncState.done++;
-      await new Promise(r => setTimeout(r, 150));
+    renderWeeklyAutoExpiredBanner();
+    await new Promise(r => setTimeout(r, 150));
   }
   autoExpireSyncState.syncing = false;
+  renderWeeklyAutoExpiredBanner();
+}
+
+async function restoreAutoExpiredItem(uid) {
+  const idx = autoExpiredItems.findIndex(x => String(x.uid) === String(uid));
+  if (idx === -1) return;
+  const rec = autoExpiredItems[idx];
+  rec.item['ステータス'] = rec.prevStatus || '書類結果待ち';
+  rec.item['結果'] = rec.prevResult || '未定';
+  addAutoExpireExempt(getAutoExpireKey(rec.item));
+  autoExpiredItems.splice(idx, 1);
+  renderAll();
+  showToast(`↩️ 「${rec.item['オーディション名']}」を【${rec.item['ステータス']}】に戻しました（7日間自動更新対象外）`);
+  if (hasGasUrl()) {
+    try {
+      await postGasUpdate(rec.item);
+    } catch (e) {
+      console.warn('Restore status error:', e);
+    }
+  }
+}
+
+function toggleAutoExpiredDetails() {
+  autoExpireExpanded = !autoExpireExpanded;
+  renderWeeklyAutoExpiredBanner();
+}
+
+function renderWeeklyAutoExpiredBanner() {
+  const el = document.getElementById('weeklyAutoExpiredBanner');
+  if (!el) return;
+  if (autoExpiredItems.length === 0) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  const syncMsg = autoExpireSyncState.syncing
+    ? `スプレッドシートへ同期中 (${autoExpireSyncState.done}/${autoExpireSyncState.total})...`
+    : autoExpireSyncState.failed > 0
+      ? `同期完了（一部エラー ${autoExpireSyncState.failed}件）`
+      : 'スプレッドシートに「完了／不合格」で反映済み';
+  const rowsHtml = autoExpireExpanded ? `<div class="weekly-auto-expired-list">${autoExpiredItems.map(rec => {
+    const it = rec.item;
+    const editBtn = it.ID ? `<button class="btn-restore-expired" onclick="openEditModal('${escapeHtml(it.ID)}')" title="編集">✏️</button>` : '';
+    return `<div class="weekly-auto-expired-row">
+      <div class="weekly-auto-expired-info">
+        <span class="talent-badge-sm" style="background:${talentColor(it['タレント名'])}">${escapeHtml(getShortTalentName(it['タレント名']))}</span>
+        <strong>${escapeHtml(it['オーディション名'])}</strong>
+        <span class="weekly-auto-expired-meta">${escapeHtml(rec.prevStatus)} → 完了(不合格)｜${escapeHtml(rec.reason)}</span>
+      </div>
+      <div class="weekly-auto-expired-actions">
+        <button class="btn-restore-expired" onclick="restoreAutoExpiredItem('${escapeHtml(rec.uid)}')">↩️ 元に戻す</button>${editBtn}
+      </div>
+    </div>`;
+  }).join('')}</div>` : '';
+  el.innerHTML = `<div class="weekly-auto-expired-head">
+    <div>
+      <strong>🗓️ 日程経過により ${autoExpiredItems.length}件 を自動で「完了／不合格（落ちた）」に更新しました</strong>
+      <span class="weekly-auto-expired-sync">${escapeHtml(syncMsg)}</span>
+    </div>
+    <button class="btn btn-secondary btn-sm" onclick="toggleAutoExpiredDetails()">${autoExpireExpanded ? '▲ 詳細を閉じる' : '▼ 対象案件を確認 / 元に戻す'}</button>
+  </div>${rowsHtml}`;
 }
 
 // ============================================================
@@ -4013,7 +4080,7 @@ function buildWeeklyReportData() {
       const status = (d['ステータス'] || '').trim();
       const result = (d['結果'] || '').trim();
       const isFail = result.startsWith('不合格') || result.startsWith('見送り') || result.startsWith('辞退');
-      const isPass = result === '合格' || status === '受注';
+      const isPass = result === '合格' || result === '出演決定' || status === '受注' || status === '出演確定';
       const isActive = status !== '完了' && !isFail;
       const stagInfo = getStagnantInfo(d);
 
@@ -4480,4 +4547,5 @@ function renderWeeklyReport() {
       </div>
     </div>`;
   }).join('');
+  renderWeeklyAutoExpiredBanner();
 }
