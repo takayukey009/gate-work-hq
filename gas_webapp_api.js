@@ -321,7 +321,7 @@ function doPost(e) {
     const lastRow = sheet.getLastRow();
     
     let foundRow = -1;
-    let isUpdate = (data.action === 'update' || (targetId && targetId !== 'undefined') || data.rowIndex);
+    let isUpdate = (data.action === 'update' || data.mode === 'update' || (targetId && targetId !== 'undefined') || data.rowIndex);
 
     // 1. rowIndex が明示されている場合
     if (data.rowIndex && Number(data.rowIndex) > 1) {
@@ -399,7 +399,7 @@ function doPost(e) {
     }
     
     // 更新指定なのに見つからなかった場合（タレント名・案件名もなし）
-    if (data.action === 'update' && foundRow === -1) {
+    if ((data.action === 'update' || data.mode === 'update') && foundRow === -1) {
       throw new Error('更新対象のレコードが見つかりません: ID ' + targetId);
     }
     
@@ -1885,5 +1885,89 @@ function initMissionSheets() {
     console.error('initMissionSheets error:', err);
     return { success: false, error: err.message };
   }
+}
+
+// ============================================================
+// 日程経過案件の定期自動落選バッチ（GASトリガー用）
+// ============================================================
+function extractAllDatesGas_(val) {
+  if (!val) return [];
+  if (val instanceof Date) return isNaN(val.getTime()) ? [] : [new Date(val.getFullYear(), val.getMonth(), val.getDate())];
+  const str = String(val).trim();
+  if (!str) return [];
+  const dates = [];
+  let lastYear = new Date().getFullYear();
+  let lastMonth = 0;
+  const re = /(?:(20\d{2})[\/\-\.年])(\d{1,2})[\/\-\.月](\d{1,2})日?|(\d{1,2})[\/月](\d{1,2})日?|(20\d{2})年(\d{1,2})月(上旬|中旬|下旬|月末|末|頃)?|(20\d{2})年(春|夏|秋|冬)/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    let y, mo, day;
+    if (m[1]) {
+      y = +m[1]; mo = +m[2]; day = +m[3]; lastYear = y; lastMonth = mo;
+    } else if (m[4]) {
+      mo = +m[4]; day = +m[5]; y = (lastMonth && mo < lastMonth) ? lastYear + 1 : lastYear; lastYear = y; lastMonth = mo;
+    } else if (m[6]) {
+      y = +m[6]; mo = +m[7];
+      day = m[8] === '上旬' ? 10 : m[8] === '中旬' ? 20 : new Date(y, mo, 0).getDate();
+      lastYear = y; lastMonth = mo;
+    } else if (m[9]) {
+      y = +m[9];
+      const map = { '春': [5, 31], '夏': [8, 31], '秋': [11, 30], '冬': [12, 31] };
+      mo = map[m[10]][0]; day = map[m[10]][1]; lastYear = y; lastMonth = mo;
+    }
+    if (mo >= 1 && mo <= 12 && day >= 1 && day <= 31) {
+      const dt = new Date(y, mo - 1, day);
+      if (dt.getMonth() === mo - 1 && dt.getDate() === day) dates.push(dt);
+    }
+  }
+  return dates;
+}
+
+function autoExpireOverdueAuditions() {
+  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) return { success: true, updated: 0 };
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const todayStr = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyy/MM/dd');
+  const maxDt = arr => arr.length ? new Date(Math.max.apply(null, arr.map(x => x.getTime()))) : null;
+  const minDt = arr => arr.length ? new Date(Math.min.apply(null, arr.map(x => x.getTime()))) : null;
+  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 17).getValues();
+  let updated = 0;
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    const status = String(row[7] || '').trim();
+    const result = String(row[10] || '').trim();
+    if (!String(row[1] || '').trim() && !String(row[3] || '').trim()) continue;
+    if (status === '完了' || status === '受注' || status === '出演確定' ||
+        result === '合格' || result === '出演決定' ||
+        result.indexOf('不合格') === 0 || result.indexOf('見送り') === 0 || result.indexOf('辞退') === 0) continue;
+    const maxRes = maxDt(extractAllDatesGas_(row[15]));
+    const maxAud = maxDt(extractAllDatesGas_(row[6]));
+    const relText = String(row[16] || '');
+    const relDts = extractAllDatesGas_(relText);
+    const maxRel = maxDt(relDts);
+    const minRel = minDt(relDts);
+    const maxDl = maxDt(extractAllDatesGas_(row[5]));
+    let expired = false;
+    if (maxRes && maxRes < todayStart) expired = true;
+    else if (maxAud && maxAud < todayStart) expired = true;
+    else if (maxRel && maxRel < todayStart) expired = true;
+    else if (minRel && minRel < todayStart && /(撮影|本番)/.test(relText) && ['情報収集', '応募準備', '書類結果待ち'].indexOf(status) !== -1) expired = true;
+    else if (maxDl) {
+      const hasFuture = (maxAud && maxAud >= todayStart) || (maxRes && maxRes >= todayStart);
+      const daysSinceDl = Math.floor((todayStart.getTime() - maxDl.getTime()) / 86400000);
+      if ((['情報収集', '応募準備'].indexOf(status) !== -1 && maxDl < todayStart) || (!hasFuture && daysSinceDl >= 14)) expired = true;
+    }
+    if (expired) {
+      const rIdx = i + 2;
+      sheet.getRange(rIdx, 8).setValue('完了');
+      sheet.getRange(rIdx, 11).setValue('不合格');
+      sheet.getRange(rIdx, 14).setValue(todayStr);
+      updated++;
+    }
+  }
+  Logger.log('autoExpireOverdueAuditions updated: ' + updated);
+  return { success: true, updated: updated };
 }
 
