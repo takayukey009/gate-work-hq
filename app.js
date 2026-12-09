@@ -246,6 +246,7 @@ function parseCSV(text) {
     headers.forEach((h, index) => {
       obj[h] = result[i][index] || '';
     });
+    obj._uid = `${obj['ID'] || 'noid'}_${i}`;
     data.push(obj);
   }
   return data;
@@ -265,6 +266,7 @@ async function loadData() {
   try {
     const rawData = await fetchSheetData('シート1');
     allData = filterActiveTalentsData(rawData);
+    processAutoExpiredAuditions();
   } catch (e) {
     console.warn('スプレッドシート読み込み失敗:', e.message);
     allData = FALLBACK_DATA;
@@ -385,7 +387,7 @@ function getStagnantInfo(d) {
   const result = (d['結果'] || '').trim();
 
   // 完了・合格・不合格・見送り・辞退済みの案件は対象外
-  if (status === '完了' || status === '受注' || result === '合格' || result.startsWith('不合格') || result.startsWith('辞退') || result.startsWith('見送り')) {
+  if (status === '完了' || status === '受注' || status === '出演確定' || result === '合格' || result === '出演決定' || result.startsWith('不合格') || result.startsWith('辞退') || result.startsWith('見送り')) {
     return null;
   }
 
@@ -3667,6 +3669,188 @@ async function handleMissionTargetSubmit(missionId, inputVal) {
 }
 
 
+
+// ============================================================
+// 日程経過案件の自動「落ちた（完了／不合格）」更新ロジック
+// ============================================================
+const AUTO_EXPIRE_EXEMPT_KEY = 'gate_auto_expire_exempt';
+let autoExpiredItems = [];
+let autoExpireSyncState = { total: 0, done: 0, failed: 0, syncing: false };
+let autoExpireExpanded = false;
+
+function extractAllDates(s) {
+  if (!s) return [];
+  if (s instanceof Date) return isNaN(s.getTime()) ? [] : [new Date(s.getFullYear(), s.getMonth(), s.getDate())];
+  const str = String(s).trim();
+  if (!str) return [];
+  const gm = str.match(/Date\((\d+),(\d+),(\d+)\)/);
+  if (gm) return [new Date(+gm[1], +gm[2], +gm[3])];
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const d = parseDate(str);
+    return d ? [new Date(d.getFullYear(), d.getMonth(), d.getDate())] : [];
+  }
+
+  const dates = [];
+  let lastYear = new Date().getFullYear();
+  let lastMonth = 0;
+  const re = /(?:(20\d{2})[\/\-\.年])(\d{1,2})[\/\-\.月](\d{1,2})日?|(\d{1,2})[\/月](\d{1,2})日?|(20\d{2})年(\d{1,2})月(上旬|中旬|下旬|月末|末|頃)?|(20\d{2})年(春|夏|秋|冬)/g;
+  for (const m of str.matchAll(re)) {
+    let y, mo, day;
+    if (m[1]) {
+      y = +m[1]; mo = +m[2]; day = +m[3];
+      lastYear = y; lastMonth = mo;
+    } else if (m[4]) {
+      mo = +m[4]; day = +m[5];
+      y = (lastMonth && mo < lastMonth) ? lastYear + 1 : lastYear;
+      lastYear = y; lastMonth = mo;
+    } else if (m[6]) {
+      y = +m[6]; mo = +m[7];
+      const tag = m[8] || '';
+      day = tag === '上旬' ? 10 : tag === '中旬' ? 20 : new Date(y, mo, 0).getDate();
+      lastYear = y; lastMonth = mo;
+    } else if (m[9]) {
+      y = +m[9];
+      const seasonMap = { '春': [5, 31], '夏': [8, 31], '秋': [11, 30], '冬': [12, 31] };
+      [mo, day] = seasonMap[m[10]];
+      lastYear = y; lastMonth = mo;
+    }
+    if (mo >= 1 && mo <= 12 && day >= 1 && day <= 31) {
+      const dt = new Date(y, mo - 1, day);
+      if (dt.getMonth() === mo - 1 && dt.getDate() === day) dates.push(dt);
+    }
+  }
+  return dates;
+}
+
+function getAutoExpireReason(d, now = new Date()) {
+  const status = (d['ステータス'] || '').trim();
+  const result = (d['結果'] || '').trim();
+  if (
+    status === '完了' || status === '受注' || status === '出演確定' ||
+    result === '合格' || result === '出演決定' ||
+    result.startsWith('不合格') || result.startsWith('見送り') || result.startsWith('辞退')
+  ) return null;
+
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const maxDt = arr => arr.length ? new Date(Math.max(...arr.map(x => x.getTime()))) : null;
+  const minDt = arr => arr.length ? new Date(Math.min(...arr.map(x => x.getTime()))) : null;
+
+  const resDts = extractAllDates(d['結果発表日'] || d['結果発表']);
+  const maxRes = maxDt(resDts);
+  if (maxRes && maxRes < todayStart) return `結果発表日(${fmtDate(maxRes)})経過`;
+
+  const audDts = extractAllDates(d['オーディション日']);
+  const maxAud = maxDt(audDts);
+  if (maxAud && maxAud < todayStart) return `AD日(${fmtDate(maxAud)})経過`;
+
+  const relText = String(d['公開日'] || '');
+  const relDts = extractAllDates(relText);
+  const maxRel = maxDt(relDts);
+  if (maxRel && maxRel < todayStart) return `本番/公開日(${fmtDate(maxRel)})経過`;
+  const minRel = minDt(relDts);
+  if (minRel && minRel < todayStart && /(撮影|本番)/.test(relText) && ['情報収集', '応募準備', '書類結果待ち'].includes(status)) {
+    return `本番/撮影開始(${fmtDate(minRel)})経過`;
+  }
+
+  const maxDl = maxDt(extractAllDates(d['締切日']));
+  if (maxDl) {
+    if (['情報収集', '応募準備'].includes(status) && maxDl < todayStart) return `締切日(${fmtDate(maxDl)})超過`;
+    const hasFuture = (maxAud && maxAud >= todayStart) || (maxRes && maxRes >= todayStart);
+    const daysSinceDl = Math.floor((todayStart - maxDl) / 86400000);
+    if (!hasFuture && daysSinceDl >= 14) return `締切(${fmtDate(maxDl)})から${daysSinceDl}日経過`;
+  }
+  return null;
+}
+
+function getAutoExpireKey(d) {
+  return `${(d['タレント名'] || '').trim()}::${(d['オーディション名'] || '').trim()}`;
+}
+
+function getAutoExpireExemptMap() {
+  try {
+    const raw = localStorage.getItem(AUTO_EXPIRE_EXEMPT_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    const nowMs = Date.now();
+    const cleaned = {};
+    Object.keys(parsed).forEach(k => { if (parsed[k] > nowMs) cleaned[k] = parsed[k]; });
+    return cleaned;
+  } catch (e) { return {}; }
+}
+
+function addAutoExpireExempt(key) {
+  try {
+    const map = getAutoExpireExemptMap();
+    map[key] = Date.now() + 7 * 86400000;
+    localStorage.setItem(AUTO_EXPIRE_EXEMPT_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+
+function buildGasUpdatePayload(item) {
+  const rawId = String(item.ID || '').trim();
+  const useId = rawId && allData.filter(x => String(x.ID || '').trim() === rawId).length === 1;
+  return {
+    token: API_TOKEN,
+    mode: 'update',
+    id: useId ? rawId : '',
+    matchTalent: useId ? undefined : (item['タレント名'] || ''),
+    matchName: useId ? undefined : (item['オーディション名'] || ''),
+    talentName: item['タレント名'],
+    type: item['案件種別'] || 'オーディション',
+    auditionName: item['オーディション名'],
+    genre: item['ジャンル'],
+    deadline: item['締切日'],
+    auditionDate: item['オーディション日'],
+    status: item['ステータス'],
+    owner: item['対応者'] || 'マネージャー',
+    result: item['結果'] || '未定',
+    notes: item['備考'] || '',
+    fileUrl: item['資料リンク'] || ''
+  };
+}
+
+function postGasUpdate(item) {
+  return fetch(GAS_WEBAPP_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify(buildGasUpdatePayload(item))
+  });
+}
+
+function processAutoExpiredAuditions() {
+  const exempt = getAutoExpireExemptMap();
+  autoExpiredItems = [];
+  const toSync = [];
+  allData.forEach(item => {
+    const key = getAutoExpireKey(item);
+    if (exempt[key]) return;
+    const reason = getAutoExpireReason(item);
+    if (!reason) return;
+    const prevStatus = item['ステータス'] || '';
+    const prevResult = item['結果'] || '';
+    item['ステータス'] = '完了';
+    item['結果'] = '不合格';
+    autoExpiredItems.push({ uid: item._uid, item, reason, prevStatus, prevResult });
+    toSync.push(item);
+  });
+  if (toSync.length > 0 && hasGasUrl()) syncAutoExpiredToSheet(toSync);
+}
+
+async function syncAutoExpiredToSheet(items) {
+  autoExpireSyncState = { total: items.length, done: 0, failed: 0, syncing: true };
+  for (const item of items) {
+    try {
+      const res = await postGasUpdate(item);
+      const json = await res.json().catch(() => ({}));
+      if (json && json.success === false) autoExpireSyncState.failed++;
+    } catch (e) {
+      autoExpireSyncState.failed++;
+    }
+    autoExpireSyncState.done++;
+      await new Promise(r => setTimeout(r, 150));
+  }
+  autoExpireSyncState.syncing = false;
+}
 
 // ============================================================
 // 週次報告・タレント別ハイライト機能 (Weekly Report / Highlights)
