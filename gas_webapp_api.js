@@ -1923,6 +1923,34 @@ function extractAllDatesGas_(val) {
   return dates;
 }
 
+function extractActionDeadlineDatesGas_(actionText, refDate, todayStart) {
+  if (!actionText) return [];
+  const str = String(actionText);
+  const dates = [];
+  const baseRef = todayStart || new Date();
+  const defaultYear = refDate ? refDate.getFullYear() : baseRef.getFullYear();
+  const re = /(?:(20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?(?:[^。\n]{0,20}?(?:〆切|締切|期限|までに|まで|迄))|(?:〆切|締切|期限)[:：\s]*(?:(20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    const yRaw = m[1] || m[4];
+    const mo = +(m[2] || m[5]);
+    const day = +(m[3] || m[6]);
+    if (mo < 1 || mo > 12 || day < 1 || day > 31) continue;
+    let y = yRaw ? +yRaw : defaultYear;
+    let dt = new Date(y, mo - 1, day);
+    if (dt.getMonth() !== mo - 1 || dt.getDate() !== day) continue;
+    if (!yRaw) {
+      if (refDate && (refDate.getTime() - dt.getTime()) / 86400000 > 180) {
+        dt = new Date(y + 1, mo - 1, day);
+      } else if ((dt.getTime() - baseRef.getTime()) / 86400000 > 60) {
+        dt = new Date(y - 1, mo - 1, day);
+      }
+    }
+    dates.push(dt);
+  }
+  return dates;
+}
+
 function autoExpireOverdueAuditions() {
   const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
   const sheet = ss.getSheetByName(SHEET_NAME);
@@ -1958,6 +1986,29 @@ function autoExpireOverdueAuditions() {
       const hasFuture = (maxAud && maxAud >= todayStart) || (maxRes && maxRes >= todayStart);
       const daysSinceDl = Math.floor((todayStart.getTime() - maxDl.getTime()) / 86400000);
       if ((['情報収集', '応募準備'].indexOf(status) !== -1 && maxDl < todayStart) || (!hasFuture && daysSinceDl >= 14)) expired = true;
+    }
+    if (!expired && ['応募準備', '書類結果待ち', '2次以降AD', '結果待ち'].indexOf(status) !== -1) {
+      const allSchedDts = []
+        .concat(extractAllDatesGas_(row[5]))
+        .concat(extractAllDatesGas_(row[6]))
+        .concat(extractAllDatesGas_(row[15]))
+        .concat(extractAllDatesGas_(row[16]));
+      const metaDts = extractAllDatesGas_(row[13]).concat(extractAllDatesGas_(row[12]));
+      const maxMeta = maxDt(metaDts);
+      let baseDt = maxDt(allSchedDts);
+      if (baseDt && baseDt >= todayStart) {
+        baseDt = null;
+      } else {
+        if (!baseDt) {
+          const actionDts = extractActionDeadlineDatesGas_(row[9], maxMeta, todayStart);
+          baseDt = maxDt(actionDts);
+          if (baseDt && baseDt >= todayStart) baseDt = null;
+        }
+        if (!baseDt) baseDt = maxMeta;
+        if (baseDt && Math.floor((todayStart.getTime() - baseDt.getTime()) / 86400000) >= 30) {
+          expired = true;
+        }
+      }
     }
     if (expired) {
       const rIdx = i + 2;

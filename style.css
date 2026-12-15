@@ -116,6 +116,14 @@ body { font-family: var(--font); background: var(--bg-alt); color: var(--text); 
   padding: 3px 10px; border-radius: 12px; min-width: 24px; text-align: center;
   animation: pulse 2s infinite;
 }
+.action-panel-meta { display: flex; align-items: center; gap: 10px; }
+.action-auto-removed {
+  background: rgba(255,255,255,.1); color: rgba(255,255,255,.78); border: 1px solid rgba(255,255,255,.18);
+  font-size: .72rem; font-weight: 600; padding: 3px 10px; border-radius: 12px; cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+.action-auto-removed:hover { background: rgba(255,255,255,.2); color: #fff; }
+.action-auto-removed.hidden { display: none; }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .7; } }
 .action-list { padding: 8px 16px; }
 .action-item {

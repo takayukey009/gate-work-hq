@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Noto+Sans+JP:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261208_1">
+    <link rel="stylesheet" href="style.css?v=20261215_1">
     <link rel="stylesheet" href="mobile.css">
 </head>
 <body>
@@ -138,7 +138,10 @@
             <div class="action-panel" id="actionPanel">
                 <div class="action-panel-header">
                     <h2>⚡ マネージャー対応待ち</h2>
-                    <span class="action-badge" id="actionCount">0</span>
+                    <div class="action-panel-meta">
+                        <button type="button" class="action-auto-removed hidden" id="actionAutoRemovedNote" onclick="openAutoExpiredFromDashboard()" title="期限切れで自動削除された案件を確認・元に戻す"></button>
+                        <span class="action-badge" id="actionCount">0</span>
+                    </div>
                 </div>
                 <div class="action-list" id="actionList">
                     <!-- Rendered by JS -->
@@ -998,6 +1001,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=20261208_1"></script>
+    <script src="app.js?v=20261215_1"></script>
 </body>
 </html>

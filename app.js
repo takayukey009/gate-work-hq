@@ -823,7 +823,7 @@ function renderStats() {
   const active = data.filter(d => d['ステータス'] !== '完了');
   const deadlineSoon = data.filter(d => { const du = daysUntil(d['締切日']); return du >= 0 && du <= 7; });
   const passed = data.filter(d => d['結果'] === '合格');
-  const managerAction = data.filter(d => ['応募準備','書類結果待ち','2次以降AD','結果待ち'].includes(d['ステータス']) && !(d['結果'] || '').startsWith('不合格'));
+  const managerAction = data.filter(d => isManagerActionItem(d));
   const stagnantCount = data.filter(d => getStagnantInfo(d) !== null).length;
   document.getElementById('statsGrid').innerHTML = [
     statCard('📋', active.length, '進行中', ''),
@@ -839,9 +839,23 @@ function statCard(icon, val, label, cls) {
 
 // ===== Action Panel =====
 function renderActionPanel() {
-  const data = getFiltered().filter(d => ['応募準備','書類結果待ち','2次以降AD','結果待ち'].includes(d['ステータス']) && !(d['結果'] || '').startsWith('不合格'));
+  const data = getFiltered().filter(d => isManagerActionItem(d));
   const panel = document.getElementById('actionPanel');
   document.getElementById('actionCount').textContent = data.length;
+  const autoRemovedBtn = document.getElementById('actionAutoRemovedNote');
+  if (autoRemovedBtn) {
+    const removedCount = autoExpiredItems.filter(rec => {
+      if (!MANAGER_ACTION_STATUSES.includes((rec.prevStatus || '').trim())) return false;
+      return currentTalent === 'all' || rec.item['タレント名'] === currentTalent;
+    }).length;
+    if (removedCount > 0) {
+      autoRemovedBtn.textContent = `🗓️ 期限1ヶ月超過 自動削除: ${removedCount}件`;
+      autoRemovedBtn.classList.remove('hidden');
+    } else {
+      autoRemovedBtn.textContent = '';
+      autoRemovedBtn.classList.add('hidden');
+    }
+  }
   const list = document.getElementById('actionList');
   if (!data.length) {
     panel.classList.add('empty');
@@ -3677,6 +3691,8 @@ async function handleMissionTargetSubmit(missionId, inputVal) {
 // 日程経過案件の自動「落ちた（完了／不合格）」更新ロジック
 // ============================================================
 const AUTO_EXPIRE_EXEMPT_KEY = 'gate_auto_expire_exempt';
+const MANAGER_ACTION_STATUSES = ['応募準備', '書類結果待ち', '2次以降AD', '結果待ち'];
+const MANAGER_ACTION_EXPIRE_DAYS = 30;
 let autoExpiredItems = [];
 let autoExpireSyncState = { total: 0, done: 0, failed: 0, syncing: false };
 let autoExpireExpanded = false;
@@ -3725,6 +3741,102 @@ function extractAllDates(s) {
   return dates;
 }
 
+/**
+ * アクション欄テキストから締切/期限に関する日付のみを抽出する（誤爆防止のため備考欄は見ない）。
+ */
+function extractActionDeadlineDates(actionText, refDate, todayStart) {
+  if (!actionText) return [];
+  const str = String(actionText);
+  const dates = [];
+  const baseRef = todayStart || new Date();
+  const defaultYear = refDate ? refDate.getFullYear() : baseRef.getFullYear();
+  const re = /(?:(20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?(?:[^。\n]{0,20}?(?:〆切|締切|期限|までに|まで|迄))|(?:〆切|締切|期限)[:：\s]*(?:(20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?/g;
+  for (const m of str.matchAll(re)) {
+    const yRaw = m[1] || m[4];
+    const mo = +(m[2] || m[5]);
+    const day = +(m[3] || m[6]);
+    if (mo < 1 || mo > 12 || day < 1 || day > 31) continue;
+    let y = yRaw ? +yRaw : defaultYear;
+    let dt = new Date(y, mo - 1, day);
+    if (dt.getMonth() !== mo - 1 || dt.getDate() !== day) continue;
+    if (!yRaw) {
+      if (refDate && (refDate - dt) / 86400000 > 180) {
+        dt = new Date(y + 1, mo - 1, day);
+      } else if ((dt - baseRef) / 86400000 > 60) {
+        dt = new Date(y - 1, mo - 1, day);
+      }
+    }
+    dates.push(dt);
+  }
+  return dates;
+}
+
+/**
+ * マネージャー対応待ち案件で、期限が1ヶ月（30日）以上過ぎている場合に自動削除理由を返す。
+ */
+function getManagerActionOverdueMonthReason(d, now = new Date()) {
+  const status = (d['ステータス'] || '').trim();
+  const result = (d['結果'] || '').trim();
+  if (!MANAGER_ACTION_STATUSES.includes(status)) return null;
+  if (
+    result === '合格' || result === '出演決定' ||
+    result.startsWith('不合格') || result.startsWith('見送り') || result.startsWith('辞退')
+  ) return null;
+
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const maxDt = arr => arr.length ? new Date(Math.max(...arr.map(x => x.getTime()))) : null;
+
+  const schedDates = [
+    ...extractAllDates(d['締切日']),
+    ...extractAllDates(d['オーディション日']),
+    ...extractAllDates(d['結果発表日'] || d['結果発表']),
+    ...extractAllDates(d['公開日'])
+  ];
+  const metaDates = [
+    ...extractAllDates(d['更新日']),
+    ...extractAllDates(d['登録日'])
+  ];
+  const maxMeta = maxDt(metaDates);
+
+  let baseDt = maxDt(schedDates);
+  if (baseDt && baseDt >= todayStart) return null;
+
+  if (!baseDt) {
+    const actionDates = extractActionDeadlineDates(d['アクション'], maxMeta, todayStart);
+    baseDt = maxDt(actionDates);
+    if (baseDt && baseDt >= todayStart) return null;
+  }
+  if (!baseDt) {
+    baseDt = maxMeta;
+  }
+  if (!baseDt) return null;
+
+  const daysElapsed = Math.floor((todayStart - baseDt) / 86400000);
+  if (daysElapsed >= MANAGER_ACTION_EXPIRE_DAYS) {
+    return `対応待ち期限(${fmtDate(baseDt)})から${daysElapsed}日経過（1ヶ月超過・自動削除）`;
+  }
+  return null;
+}
+
+/**
+ * 「マネージャー対応待ち」一覧に表示する対象かどうかを判定する。
+ */
+function isManagerActionItem(d, now = new Date()) {
+  const status = (d['ステータス'] || '').trim();
+  const result = (d['結果'] || '').trim();
+  if (!MANAGER_ACTION_STATUSES.includes(status) || result.startsWith('不合格')) return false;
+  const exempt = getAutoExpireExemptMap();
+  if (exempt[getAutoExpireKey(d)]) return true;
+  return !getManagerActionOverdueMonthReason(d, now);
+}
+
+function openAutoExpiredFromDashboard() {
+  autoExpireExpanded = true;
+  showSection('weekly_report');
+  renderWeeklyAutoExpiredBanner();
+  document.getElementById('weeklyAutoExpiredBanner')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 function getAutoExpireReason(d, now = new Date()) {
   const status = (d['ステータス'] || '').trim();
   const result = (d['結果'] || '').trim();
@@ -3762,6 +3874,8 @@ function getAutoExpireReason(d, now = new Date()) {
     const daysSinceDl = Math.floor((todayStart - maxDl) / 86400000);
     if (!hasFuture && daysSinceDl >= 14) return `締切(${fmtDate(maxDl)})から${daysSinceDl}日経過`;
   }
+  const mgrOverdueReason = getManagerActionOverdueMonthReason(d, now);
+  if (mgrOverdueReason) return mgrOverdueReason;
   return null;
 }
 
