@@ -8,8 +8,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Noto+Sans+JP:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20270101_2">
-    <link rel="stylesheet" href="mobile.css?v=20270101_2">
+    <link rel="stylesheet" href="style.css?v=20270101_3">
+    <link rel="stylesheet" href="mobile.css?v=20270101_3">
 </head>
 <body>
     <!-- Sidebar -->
@@ -1070,7 +1070,8 @@
                 </button>
             </div>
             <div class="inbox-toolbar-actions">
-                <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync()">🔄 再同期</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync(7)">🔄 再同期</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnSyncBackfill30" onclick="triggerManualSync(30)" title="過去30日間のメールを遡って再スキャン">🗓️ 30日遡り同期</button>
                 <button type="button" class="btn btn-primary btn-xs hidden" id="btnApproveAllInbox" onclick="approveAllPendingInbox()">✅ すべて承認</button>
             </div>
         </div>
@@ -1082,6 +1083,6 @@
         </div>
     </aside>
 
-    <script src="app.js?v=20270101_2"></script>
+    <script src="app.js?v=20270101_3"></script>
 </body>
 </html>

@@ -5293,21 +5293,47 @@ async function loadInboxItems(status = inboxTab) {
   renderInboxDrawer();
 }
 
-async function triggerManualSync() {
+function formatInboxDateValue(val) {
+  if (val == null || val === '') return '-';
+  const str = String(val).trim();
+  if (!str) return '-';
+  const isRawJsDate = /GMT[+-]\d{4}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{4}|^\d{4}-\d{2}-\d{2}T/.test(str);
+  if (isRawJsDate) {
+    const d = new Date(str);
+    if (!isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const dy = String(d.getDate()).padStart(2, '0');
+      const hh = d.getHours();
+      const mm = d.getMinutes();
+      if (hh === 0 && mm === 0) return `${y}/${mo}/${dy}`;
+      return `${y}/${mo}/${dy} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+  }
+  return str;
+}
+
+async function triggerManualSync(days = 7) {
   if (isManualSyncing) return;
+  const parsedDays = Number(days);
+  const syncDays = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.min(60, Math.max(1, Math.round(parsedDays))) : 7;
   isManualSyncing = true;
   updateSyncStatusBarUI();
+
+  const backfillBtn = document.getElementById('btnSyncBackfill30');
+  if (backfillBtn) backfillBtn.disabled = true;
 
   let syncedViaApi = false;
   let summaryMsg = '';
 
   if (hasGasUrl()) {
     try {
+      const timeoutMs = syncDays > 7 ? 35000 : 25000;
       const json = await fetchWithTimeout(GAS_WEBAPP_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify({ token: API_TOKEN, mode: 'sync_now', days: 7 })
-      }, 25000);
+        body: JSON.stringify({ token: API_TOKEN, mode: 'sync_now', days: syncDays })
+      }, timeoutMs);
 
       if (json && json.success === true && ('emailsScanned' in json || 'pendingCount' in json || 'syncedAt' in json)) {
         syncedViaApi = true;
@@ -5323,7 +5349,8 @@ async function triggerManualSync() {
           autoApplied: Number(json.autoApplied || 0),
           pending: Number(json.pendingAdded || 0)
         };
-        summaryMsg = `🔄 同期完了（メール${json.emailsScanned || 0}件確認・新規検知${json.pendingAdded || 0}件・自動反映${json.autoApplied || 0}件）`;
+        const scopePrefix = syncDays > 7 ? `過去${syncDays}日間の` : '';
+        summaryMsg = `🔄 ${scopePrefix}同期完了（メール${json.emailsScanned || 0}件確認・新規検知${json.pendingAdded || 0}件・自動反映${json.autoApplied || 0}件）`;
       }
     } catch (e) {
       // 未デプロイ時はシート再読込のみにフォールバック
@@ -5334,6 +5361,7 @@ async function triggerManualSync() {
   loadCalendarData();
 
   isManualSyncing = false;
+  if (backfillBtn) backfillBtn.disabled = false;
   if (!syncedViaApi && syncApiAvailable === null) {
     syncApiAvailable = false;
   }
@@ -5473,8 +5501,8 @@ function renderInboxDrawer() {
       <div class="inbox-fields-grid">
         <div><span class="inbox-field-lbl">ステータス:</span>${escapeHtml(item.status || '-')}</div>
         <div><span class="inbox-field-lbl">結果:</span>${escapeHtml(item.result || '未定')}</div>
-        <div><span class="inbox-field-lbl">締切:</span>${escapeHtml(item.deadline || '-')}</div>
-        <div><span class="inbox-field-lbl">AD日:</span>${escapeHtml(item.auditionDate || '-')}</div>
+        <div><span class="inbox-field-lbl">締切:</span>${escapeHtml(formatInboxDateValue(item.deadline))}</div>
+        <div><span class="inbox-field-lbl">AD日:</span>${escapeHtml(formatInboxDateValue(item.auditionDate))}</div>
         ${(item.nextAction || item.action) ? `<div style="grid-column:1/-1"><span class="inbox-field-lbl">次アクション:</span>${escapeHtml(item.nextAction || item.action)}</div>` : ''}
       </div>
       ${(item.emailSubject || snippetText) ? `<div class="inbox-snippet">
