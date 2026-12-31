@@ -8,15 +8,16 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Noto+Sans+JP:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261215_1">
-    <link rel="stylesheet" href="mobile.css">
+    <link rel="stylesheet" href="style.css?v=20270101_1">
+    <link rel="stylesheet" href="mobile.css?v=20270101_1">
 </head>
 <body>
     <!-- Sidebar -->
     <aside class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="logo-wrap">
-                <span class="logo-main">GATE</span>
+                <img src="Gate_llc_logo_red.png" alt="GATE株式会社" class="sidebar-logo-img" onerror="this.style.display='none';this.nextElementSibling.style.display='inline-block';">
+                <span class="logo-main" style="display:none">GATE</span>
                 <span class="logo-sub">WORK HQ</span>
             </div>
         </div>
@@ -65,10 +66,10 @@
         </nav>
 
         <div class="sidebar-footer">
-            <a href="https://docs.google.com/spreadsheets/d/1NBZce4Xqx7FgbXujQlaO15xd-nAZvUmAqBVGRBgIaGU/edit" target="_blank" class="btn btn-edit-sheet">
+            <a href="https://docs.google.com/spreadsheets/d/1NBZce4Xqx7FgbXujQlaO15xd-nAZvUmAqBVGRBgIaGU/edit" target="_blank" rel="noopener noreferrer" class="btn btn-edit-sheet">
                 📊 スプレッドシートを編集
             </a>
-            <button class="btn btn-secondary btn-refresh" onclick="location.reload()">🔄 データ更新</button>
+            <button type="button" class="btn btn-secondary btn-refresh" onclick="triggerManualSync()">🔄 データ再同期</button>
         </div>
     </aside>
 
@@ -89,9 +90,32 @@
                 <div class="talent-filter" id="talentFilter">
                     <!-- Rendered by JS -->
                 </div>
-                <div class="current-date" id="currentDate"></div>
             </div>
+            <div class="current-date" id="currentDate"></div>
         </header>
+
+        <!-- Auto-Sync Status Bar -->
+        <div class="sync-status-bar" id="syncStatusBar">
+            <div class="sync-status-left">
+                <span class="sync-dot synced" id="syncDot" aria-hidden="true"></span>
+                <span class="sync-status-text" id="syncStatusText">同期状態を確認中...</span>
+                <span class="sync-status-sub" id="syncStatusSub"></span>
+            </div>
+            <div class="sync-status-actions">
+                <button type="button" class="btn-sync-inbox" id="btnOpenInbox" onclick="openInboxDrawer()" title="自動検知レビューを開く (ショートカット: I)">
+                    <span>📥 自動検知レビュー</span>
+                    <span class="sync-inbox-badge hidden" id="inboxPendingBadge">0</span>
+                </button>
+                <button type="button" class="btn-sync-now" id="btnSyncNow" onclick="triggerManualSync()" title="メール・フォームを今すぐ同期">
+                    <span class="sync-now-icon" id="syncNowIcon">🔄</span>
+                    <span id="syncNowLabel">メール/フォーム今すぐ同期</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-sync-add" onclick="openAddModal()" title="新規案件登録 (ショートカット: N)">
+                    <span>＋ 新規登録</span>
+                    <kbd class="kbd-hint">N</kbd>
+                </button>
+            </div>
+        </div>
 
         <!-- Talent Assets & Press Kit Quick Bar -->
         <div class="talent-kit-bar hidden" id="talentKitBar">
@@ -100,14 +124,37 @@
 
         <!-- ===== DASHBOARD ===== -->
         <section class="content-section active" id="section-dashboard">
-            <!-- Stats Row -->
+            <!-- Stats Row (4 Columns) -->
             <div class="stats-grid" id="statsGrid">
                 <!-- Rendered by JS -->
             </div>
 
-            <!-- Weekly Report Quick Highlight Banner -->
-            <div class="weekly-dash-banner" id="dashWeeklyHighlightBanner">
-                <!-- Rendered by JS -->
+            <!-- Primary Focus Hero Grid (Action Required + Upcoming Deadlines Above the Fold) -->
+            <div class="dashboard-hero-grid">
+                <!-- Action Required Panel -->
+                <div class="action-panel" id="actionPanel">
+                    <div class="action-panel-header">
+                        <div class="action-panel-title-wrap">
+                            <h2>⚡ マネージャー対応待ち</h2>
+                            <span class="action-badge" id="actionCount">0</span>
+                        </div>
+                        <div class="action-panel-meta">
+                            <button type="button" class="action-auto-removed hidden" id="actionAutoRemovedNote" onclick="openAutoExpiredFromDashboard()" title="期限切れで自動削除された案件を確認・元に戻す"></button>
+                        </div>
+                    </div>
+                    <div class="action-list" id="actionList">
+                        <!-- Rendered by JS -->
+                    </div>
+                </div>
+
+                <!-- Upcoming Deadlines -->
+                <div class="card card-hero-deadlines">
+                    <div class="card-header">
+                        <h3><span class="accent-letter">D</span>EADLINES</h3>
+                        <span class="card-subtitle">直近の締切・本日対応</span>
+                    </div>
+                    <div class="card-body" id="dashDeadlines"></div>
+                </div>
             </div>
 
             <!-- Stagnant & Alert Panel (長期放置・書類結果待ち・締切超過) -->
@@ -121,12 +168,12 @@
                     </div>
                     <div class="stagnant-header-right">
                         <div class="stagnant-filter-pills" id="stagnantFilterPills">
-                            <button class="stagnant-pill active" data-stagnant-filter="all">すべて</button>
-                            <button class="stagnant-pill" data-stagnant-filter="deadline">🚨 締切超過</button>
-                            <button class="stagnant-pill" data-stagnant-filter="result">⏳ 結果待ち停滞</button>
-                            <button class="stagnant-pill" data-stagnant-filter="info">💤 情報収集停滞</button>
+                            <button type="button" class="stagnant-pill active" data-stagnant-filter="all">すべて</button>
+                            <button type="button" class="stagnant-pill" data-stagnant-filter="deadline">🚨 締切超過</button>
+                            <button type="button" class="stagnant-pill" data-stagnant-filter="result">⏳ 結果待ち停滞</button>
+                            <button type="button" class="stagnant-pill" data-stagnant-filter="info">💤 情報収集停滞</button>
                         </div>
-                        <button class="btn-toggle-stagnant" id="btnToggleStagnant" title="表示切り替え">▼</button>
+                        <button type="button" class="btn-toggle-stagnant" id="btnToggleStagnant" title="表示切り替え">▼</button>
                     </div>
                 </div>
                 <div class="stagnant-list" id="stagnantList">
@@ -134,36 +181,18 @@
                 </div>
             </div>
 
-            <!-- Action Required Panel -->
-            <div class="action-panel" id="actionPanel">
-                <div class="action-panel-header">
-                    <h2>⚡ マネージャー対応待ち</h2>
-                    <div class="action-panel-meta">
-                        <button type="button" class="action-auto-removed hidden" id="actionAutoRemovedNote" onclick="openAutoExpiredFromDashboard()" title="期限切れで自動削除された案件を確認・元に戻す"></button>
-                        <span class="action-badge" id="actionCount">0</span>
-                    </div>
-                </div>
-                <div class="action-list" id="actionList">
-                    <!-- Rendered by JS -->
-                </div>
+            <!-- Weekly Report Quick Highlight Banner -->
+            <div class="weekly-dash-banner" id="dashWeeklyHighlightBanner">
+                <!-- Rendered by JS -->
             </div>
 
             <!-- Dashboard Grid -->
             <div class="dashboard-grid">
-                <!-- Upcoming Deadlines -->
-                <div class="card">
-                    <div class="card-header">
-                        <h3><span class="accent-letter">D</span>EADLINES</h3>
-                        <span class="card-subtitle">今後2週間</span>
-                    </div>
-                    <div class="card-body" id="dashDeadlines"></div>
-                </div>
-
                 <!-- Recent Updates -->
-                <div class="card">
+                <div class="card card-wide">
                     <div class="card-header">
                         <h3><span class="accent-letter">R</span>ECENT</h3>
-                        <span class="card-subtitle">直近スケジュール</span>
+                        <span class="card-subtitle">直近スケジュール（AD・OA・Googleカレンダー）</span>
                     </div>
                     <div class="card-body" id="dashRecent"></div>
                 </div>
@@ -269,6 +298,7 @@
                             <th>対応者</th>
                             <th>結果</th>
                             <th>アクション</th>
+                            <th>操作</th>
                         </tr>
                     </thead>
                     <tbody id="listBody"></tbody>
@@ -360,6 +390,7 @@
                             <th>ステータス</th>
                             <th>対応者</th>
                             <th>備考</th>
+                            <th>操作</th>
                         </tr>
                     </thead>
                     <tbody id="worksBody"></tbody>
@@ -598,20 +629,26 @@
                 <h2 id="modalTitle">＋ 案件追加</h2>
                 <button class="modal-close" onclick="closeAddModal()">✕</button>
             </div>
-            <!-- スマート自動パース入力セクション -->
-            <div class="smart-paste-section">
-                <div class="smart-paste-header" onclick="toggleSmartPaste()">
-                    <span class="smart-paste-title">🪄 メール・打診文の貼り付けで自動入力</span>
-                    <button type="button" class="btn-toggle-smart" id="toggleSmartBtn">＋ 開く</button>
-                </div>
-                <div class="smart-paste-body hidden" id="smartPasteBody">
-                    <textarea id="smartPasteInput" class="smart-paste-textarea" placeholder="メール本文や募集要項をここに貼り付けてください。タレント名・案件名・締切日・オーディション日・条件等を自動判定して下のフォームに自動反映します。"></textarea>
+            <!-- 入力モード切替 & スマート自動パース入力セクション -->
+            <div class="modal-mode-tabs" id="modalModeTabs">
+                <button type="button" class="modal-mode-tab active" data-mode="form" onclick="setAddModalMode('form')">📝 フォーム入力</button>
+                <button type="button" class="modal-mode-tab" data-mode="paste" onclick="setAddModalMode('paste')">🪄 メール・打診文を貼り付けて自動入力</button>
+            </div>
+            <div class="smart-paste-section hidden" id="smartPasteSection">
+                <div class="smart-paste-body" id="smartPasteBody">
+                    <textarea id="smartPasteInput" class="smart-paste-textarea" placeholder="メール本文・打診テキスト・募集要項をそのまま貼り付けてください。タレント名・案件名・締切日・オーディション日・ステータス/合否などを自動抽出して下のフォームに反映します。"></textarea>
                     <div class="smart-paste-actions">
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="clearSmartPaste()">クリア</button>
-                        <button type="button" class="btn btn-primary btn-sm" onclick="applySmartParse()">⚡ 自動解析してフォームに反映</button>
+                        <span class="smart-paste-hint" id="smartParseStatusHint">貼り付け後に「自動解析」を押すと下のフォームへ即座に展開されます</span>
+                        <div class="smart-paste-btns">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearSmartPaste()">クリア</button>
+                            <button type="button" class="btn btn-primary btn-sm" id="btnApplySmartParse" onclick="applySmartParse()">⚡ 自動解析してフォームに反映</button>
+                        </div>
                     </div>
+                    <div class="smart-parse-summary hidden" id="smartParseSummary"></div>
                 </div>
             </div>
+            <!-- 重複検知・Upsert切替アラート -->
+            <div class="duplicate-warning-banner hidden" id="duplicateWarningBanner"></div>
             <form id="addForm" onsubmit="return handleAddSubmit(event)">
                 <div class="form-grid">
                     <div class="form-group">
@@ -637,7 +674,6 @@
                             <option value="寺崎ひな">⭐ 寺崎ひな</option>
                             <option value="相馬寿樹">🕺 相馬寿樹</option>
                             <option value="実倉萌笑">🌷 実倉萌笑</option>
-                            <option value="吉富千桜">🍒 吉富千桜</option>
                         </select>
                     </div>
                     <div class="form-group">
@@ -691,6 +727,16 @@
                             <option value="結果待ち">結果待ち</option>
                             <option value="受注">受注</option>
                             <option value="完了">完了</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="f-result">結果</label>
+                        <select id="f-result">
+                            <option value="未定">未定</option>
+                            <option value="結果待ち">結果待ち</option>
+                            <option value="合格">合格</option>
+                            <option value="不合格">不合格</option>
+                            <option value="辞退">辞退</option>
                         </select>
                     </div>
                     <div class="form-group">
@@ -799,7 +845,7 @@
                         <select id="sf-approachMethod">
                             <option value="">選択...</option>
                             <option value="メール">📧 メール</option>
-                            <option value="対面">🤝 对面</option>
+                            <option value="対面">🤝 対面</option>
                             <option value="電話">📞 電話</option>
                             <option value="会食">🍶 会食</option>
                             <option value="イベント">🎪 イベント</option>
@@ -1001,6 +1047,41 @@
         </div>
     </div>
 
-    <script src="app.js?v=20261215_1"></script>
+    <!-- 自動検知レビュー ドロワー (Email / Form Inbox) -->
+    <div class="inbox-overlay" id="syncInboxOverlay" onclick="closeInboxDrawer()"></div>
+    <aside class="inbox-drawer" id="syncInboxDrawer" aria-label="自動検知レビュー">
+        <div class="inbox-drawer-header">
+            <div class="inbox-drawer-title-group">
+                <span class="inbox-eyebrow">AUTO-SYNC INBOX</span>
+                <h2>📥 メール・フォーム自動検知レビュー</h2>
+            </div>
+            <button type="button" class="modal-close" onclick="closeInboxDrawer()" aria-label="閉じる">✕</button>
+        </div>
+        <div class="inbox-drawer-toolbar">
+            <div class="inbox-tabs" id="inboxTabs">
+                <button type="button" class="inbox-tab active" data-inbox-tab="pending" onclick="setInboxTab('pending')">
+                    未承認 <span class="inbox-tab-count" id="inboxCountPending">0</span>
+                </button>
+                <button type="button" class="inbox-tab" data-inbox-tab="applied" onclick="setInboxTab('applied')">
+                    反映済 <span class="inbox-tab-count" id="inboxCountApplied">0</span>
+                </button>
+                <button type="button" class="inbox-tab" data-inbox-tab="dismissed" onclick="setInboxTab('dismissed')">
+                    却下済 <span class="inbox-tab-count" id="inboxCountDismissed">0</span>
+                </button>
+            </div>
+            <div class="inbox-toolbar-actions">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync()">🔄 再同期</button>
+                <button type="button" class="btn btn-primary btn-xs hidden" id="btnApproveAllInbox" onclick="approveAllPendingInbox()">✅ すべて承認</button>
+            </div>
+        </div>
+        <div class="inbox-drawer-body" id="inboxList">
+            <div class="empty-state">
+                <div class="empty-icon">📥</div>
+                <p>自動検知キューを読み込み中...</p>
+            </div>
+        </div>
+    </aside>
+
+    <script src="app.js?v=20270101_1"></script>
 </body>
 </html>

@@ -159,6 +159,23 @@ let currentTalent = 'all';
 let currentSection = 'dashboard';
 let calYear, calMonth;
 
+// ===== Auto-Sync & Inbox State =====
+let syncApiAvailable = null; // null: checking, true: ready, false: standby (pre-deploy)
+let syncStatusData = {
+  lastSyncedAt: null,
+  autoSyncEnabled: false,
+  pendingCount: 0,
+  appliedCount: 0,
+  dismissedCount: 0,
+  lastSummary: null
+};
+let inboxItems = [];
+let inboxCounts = { pending: 0, applied: 0, dismissed: 0 };
+let inboxTab = 'pending';
+let isManualSyncing = false;
+let editingInboxId = null;
+let addModalMode = 'form';
+
 // ===== Data Fetch =====
 async function fetchWithTimeout(url, options = {}, timeout = 5000, responseType = 'json') {
   const controller = new AbortController();
@@ -262,6 +279,22 @@ function filterActiveTalentsData(rows) {
   });
 }
 
+async function reloadSheetData() {
+  try {
+    const rawData = await fetchSheetData('シート1');
+    allData = filterActiveTalentsData(rawData);
+    processAutoExpiredAuditions();
+  } catch (e) {
+    console.warn('スプレッドシート読み込み失敗:', e.message);
+  }
+  try {
+    allSalesAttackData = await fetchSheetData('営業アタック');
+  } catch (salesErr) {
+    console.warn('営業アタックデータの読み込みに失敗しました:', salesErr.message);
+  }
+  renderAll();
+}
+
 async function loadData() {
   try {
     const rawData = await fetchSheetData('シート1');
@@ -306,10 +339,10 @@ async function loadData() {
     }
   }
 
-  // 売上データを非同期で取得（ダッシュボード表示後）
+  // 売上・カレンダー・自動同期ステータスを非同期で取得（ダッシュボード表示後）
   loadSalesData();
-  // カレンダーデータを非同期で取得
   loadCalendarData();
+  loadSyncStatusAndInbox();
 }
 
 async function loadCalendarData() {
@@ -822,19 +855,36 @@ function renderStats() {
   const data = getFiltered();
   const active = data.filter(d => d['ステータス'] !== '完了');
   const deadlineSoon = data.filter(d => { const du = daysUntil(d['締切日']); return du >= 0 && du <= 7; });
-  const passed = data.filter(d => d['結果'] === '合格');
   const managerAction = data.filter(d => isManagerActionItem(d));
   const stagnantCount = data.filter(d => getStagnantInfo(d) !== null).length;
   document.getElementById('statsGrid').innerHTML = [
-    statCard('📋', active.length, '進行中', ''),
-    statCard('⏰', deadlineSoon.length, '今週の締切', ''),
-    statCard('⚡', managerAction.length, '対応待ち', 'urgent'),
-    statCard('⚠️', stagnantCount, '停滞・要確認', stagnantCount > 0 ? 'urgent' : '')
+    statCard('📋', active.length, '進行中', '', "showSection('kanban')"),
+    statCard('⏰', deadlineSoon.length, '今週の締切', deadlineSoon.length > 0 ? 'urgent' : '', "scrollToDashElement('dashDeadlines')"),
+    statCard('⚡', managerAction.length, '対応待ち', managerAction.length > 0 ? 'urgent' : '', "scrollToDashElement('actionPanel')"),
+    statCard('⚠️', stagnantCount, '停滞・要確認', stagnantCount > 0 ? 'urgent' : '', "scrollToDashElement('stagnantAlertPanel')")
   ].join('');
 }
 
-function statCard(icon, val, label, cls) {
-  return `<div class="stat-card ${cls}"><span class="stat-icon">${icon}</span><div class="stat-body"><span class="stat-value">${val}</span><span class="stat-label">${label}</span></div></div>`;
+function statCard(icon, val, label, cls, onClickExpr) {
+  const clickAttr = onClickExpr ? ` onclick="${onClickExpr}" role="button" tabindex="0"` : '';
+  return `<div class="stat-card ${cls}"${clickAttr}><span class="stat-icon">${icon}</span><div class="stat-body"><span class="stat-value">${val}</span><span class="stat-label">${label}</span></div></div>`;
+}
+
+function scrollToDashElement(elId) {
+  if (currentSection !== 'dashboard') showSection('dashboard');
+  const el = document.getElementById(elId);
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function getNextStageStatus(status) {
+  const nextMap = {
+    '情報収集': '応募準備',
+    '応募準備': '書類結果待ち',
+    '書類結果待ち': '2次以降AD',
+    '2次以降AD': '結果待ち',
+    '結果待ち': '受注'
+  };
+  return nextMap[status] || null;
 }
 
 // ===== Action Panel =====
@@ -849,7 +899,7 @@ function renderActionPanel() {
       return currentTalent === 'all' || rec.item['タレント名'] === currentTalent;
     }).length;
     if (removedCount > 0) {
-      autoRemovedBtn.textContent = `🗓️ 期限1ヶ月超過 自動削除: ${removedCount}件`;
+      autoRemovedBtn.textContent = `🗓️ 期限超過 自動整理: ${removedCount}件`;
       autoRemovedBtn.classList.remove('hidden');
     } else {
       autoRemovedBtn.textContent = '';
@@ -861,38 +911,60 @@ function renderActionPanel() {
     panel.classList.add('empty');
     list.innerHTML = '';
     document.querySelector('.action-empty-msg')?.remove();
-    panel.insertAdjacentHTML('beforeend', '<p class="action-empty-msg">✨ 対応待ちはありません</p>');
+    panel.insertAdjacentHTML('beforeend', '<p class="action-empty-msg">✨ 対応待ちの案件はありません</p>');
     return;
   }
   panel.classList.remove('empty');
   document.querySelector('.action-empty-msg')?.remove();
   list.innerHTML = data.map(d => {
+    const id = escapeHtml(d['ID']);
+    const status = (d['ステータス'] || '').trim();
+    const nextStatus = getNextStageStatus(status);
     let dateInfo = '';
+    let isUrgentDate = false;
     const resDate = d['結果発表'] || d['結果発表日'];
-    if (['書類結果待ち', '結果待ち'].includes(d['ステータス']) && resDate) {
+    if (['書類結果待ち', '結果待ち'].includes(status) && resDate) {
       const parsed = parseDate(resDate);
       dateInfo = '結果 ' + (parsed ? fmtDate(resDate) : resDate);
+      if (parsed && daysUntil(resDate) <= 2) isUrgentDate = true;
     } else if (d['締切日']) {
-      dateInfo = '〆 ' + fmtDate(d['締切日']);
+      const du = daysUntil(d['締切日']);
+      dateInfo = du <= 0 ? '🔥 本日〆' : '〆 ' + fmtDate(d['締切日']);
+      if (du <= 3) isUrgentDate = true;
     }
+    const statusOpts = STATUS_ORDER.map(st => `<option value="${escapeHtml(st)}"${status === st ? ' selected' : ''}>${escapeHtml(st)}</option>`).join('');
+    const nextBtn = nextStatus
+      ? `<button type="button" class="btn-quick-next" onclick="event.stopPropagation();quickUpdateStatus('${id}', '${escapeHtml(nextStatus)}')" title="「${escapeHtml(nextStatus)}」へ進める">→ ${escapeHtml(nextStatus === '書類結果待ち' ? '応募済' : nextStatus === '2次以降AD' ? '書類通過' : nextStatus)}</button>`
+      : '';
     return `<div class="action-item">
-    <span class="action-talent-badge" style="background:${talentColor(d['タレント名'])}">${escapeHtml(d['タレント名'])}</span>
-    <div class="action-info"><div class="action-title">${escapeHtml(d['オーディション名'])}</div><div class="action-desc">${escapeHtml(d['アクション'])}</div></div>
-    <span class="action-due">${escapeHtml(dateInfo)}</span>
-  </div>`;
+      <span class="action-talent-badge" style="background:${talentColor(d['タレント名'])}">${escapeHtml(d['タレント名'])}</span>
+      <div class="action-info" onclick="openEditModal('${id}')" title="クリックして詳細を編集">
+        <div class="action-title">${escapeHtml(d['オーディション名'])}</div>
+        <div class="action-desc">${escapeHtml(d['アクション'] || status)}</div>
+      </div>
+      <div class="action-row-controls">
+        ${dateInfo ? `<span class="action-due ${isUrgentDate ? 'urgent' : ''}">${escapeHtml(dateInfo)}</span>` : ''}
+        <select class="inline-status-select" aria-label="ステータス変更" onchange="quickUpdateStatus('${id}', this.value)">${statusOpts}</select>
+        ${nextBtn}
+        <button type="button" class="btn-quick-pass" onclick="event.stopPropagation();quickUpdateStatus('${id}', '受注', '合格')" title="合格・受注にする">受</button>
+        <button type="button" class="btn-quick-fail" onclick="event.stopPropagation();quickUpdateStatus('${id}', '完了', '不合格')" title="不合格・完了にする（仮予定も削除）">落</button>
+      </div>
+    </div>`;
   }).join('');
 }
 
 // ===== Deadlines =====
 function renderDeadlines() {
-  const data = getFiltered().filter(d => d['締切日'] && daysUntil(d['締切日']) >= 0).sort((a,b) => daysUntil(a['締切日']) - daysUntil(b['締切日'])).slice(0, 6);
+  const data = getFiltered().filter(d => d['締切日'] && daysUntil(d['締切日']) >= 0 && d['ステータス'] !== '完了').sort((a,b) => daysUntil(a['締切日']) - daysUntil(b['締切日'])).slice(0, 6);
   const el = document.getElementById('dashDeadlines');
   if (!data.length) { el.innerHTML = '<div class="empty-state"><div class="empty-icon">📭</div><p>今後の締切はありません</p></div>'; return; }
   el.innerHTML = data.map(d => {
+    const id = escapeHtml(d['ID']);
     const dd = parseDate(d['締切日']);
     const du = daysUntil(d['締切日']);
     const urgent = du <= 3 ? 'deadline-urgent' : '';
-    return `<div class="deadline-item"><div class="deadline-date"><span class="day ${urgent}">${dd?dd.getDate():'-'}</span><span class="month">${dd?['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][dd.getMonth()]:''}</span></div><div class="deadline-info"><div class="deadline-title">${escapeHtml(d['オーディション名'])}</div><div class="deadline-meta"><span class="talent-badge-sm" style="background:${talentColor(d['タレント名'])}">${escapeHtml(d['タレント名'])}</span> ${du<=0?'⚠️ 今日！':du+'日後'}</div></div></div>`;
+    const dueLabel = du <= 0 ? '<span class="badge-deadline-urgent">⚠️ 今日！</span>' : du === 1 ? '<span class="badge-deadline-urgent">⏰ 明日</span>' : `${du}日後`;
+    return `<div class="deadline-item clickable" onclick="openEditModal('${id}')" title="クリックして詳細を編集"><div class="deadline-date"><span class="day ${urgent}">${dd?dd.getDate():'-'}</span><span class="month">${dd?['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][dd.getMonth()]:''}</span></div><div class="deadline-info"><div class="deadline-title">${escapeHtml(d['オーディション名'])}</div><div class="deadline-meta"><span class="talent-badge-sm" style="background:${talentColor(d['タレント名'])}">${escapeHtml(d['タレント名'])}</span> ${dueLabel}</div></div></div>`;
   }).join('');
 }
 
@@ -1095,25 +1167,25 @@ async function handleKanbanDrop(id, newStatus) {
   if (!item) return;
   if (item['ステータス'] === newStatus) return;
 
-  const oldStatus = item['ステータス'];
+  const prevStatus = item['ステータス'];
+  const prevResult = item['結果'];
   item['ステータス'] = newStatus;
-  
+
   // 受注にドロップした場合は結果を「合格」に
   if (newStatus === '受注') {
     item['結果'] = '合格';
   }
 
-  renderKanban();
-  renderStats();
-  renderActionPanel();
+  renderAll();
   showToast(`⚡ 「${item['オーディション名']}」を【${newStatus}】へ移動しました`);
 
-  // GAS WebApp API へ安全に上書き保存 (Upsert)
+  // GAS WebApp API へ安全に上書き保存 (Upsert / mode:'update' で action 列と衝突しない)
   if (hasGasUrl()) {
     try {
+      const nextActionVal = item['アクション'] || '';
       const payload = {
         token: API_TOKEN,
-        action: 'update',
+        mode: 'update',
         id: String(item.ID),
         talentName: item['タレント名'],
         type: item['案件種別'] || 'オーディション',
@@ -1121,9 +1193,12 @@ async function handleKanbanDrop(id, newStatus) {
         genre: item['ジャンル'],
         deadline: item['締切日'],
         auditionDate: item['オーディション日'],
+        resultDate: item['結果発表'] || item['結果発表日'] || '',
+        releaseDate: item['公開日'] || '',
         status: newStatus,
         owner: item['対応者'] || 'マネージャー',
-        action: item['アクション'] || '',
+        nextAction: nextActionVal,
+        action: nextActionVal,
         result: item['結果'] || '未定',
         notes: item['備考'] || '',
         fileUrl: item['資料リンク'] || ''
@@ -1135,10 +1210,17 @@ async function handleKanbanDrop(id, newStatus) {
       });
       const json = await res.json();
       if (!json.success) {
-        console.warn('Kanban update warning:', json.error);
+        throw new Error(json.error || '更新に失敗しました');
+      }
+      if (json.calendarCleaned > 0) {
+        showToast(`📅 仮予定 ${json.calendarCleaned}件をカレンダーから自動削除しました`);
+        loadCalendarData();
       }
     } catch (err) {
-      console.warn('Kanban API update error:', err);
+      item['ステータス'] = prevStatus;
+      item['結果'] = prevResult;
+      renderAll();
+      showToast('❌ 保存エラーのため元に戻しました: ' + err.message);
     }
   }
 }
@@ -1212,18 +1294,29 @@ async function quickUpdateStatus(id, newStatus, newResult) {
   const item = allData.find(d => String(d.ID) === String(id));
   if (!item) return;
 
-  if (newStatus) item['ステータス'] = newStatus;
-  if (newResult !== undefined) item['結果'] = newResult;
+  const prevStatus = item['ステータス'];
+  const prevResult = item['結果'];
+
+  const isReject = typeof newResult === 'string' && /^(不合格|落選|辞退|見送り)/.test(newResult);
+  if (isReject) {
+    item['ステータス'] = '完了';
+    item['結果'] = newResult;
+  } else {
+    if (newStatus) item['ステータス'] = newStatus;
+    if (newResult !== undefined) item['結果'] = newResult;
+    else if (newStatus === '受注') item['結果'] = '合格';
+  }
 
   renderAll();
   const resMsg = newResult ? `（結果: ${newResult}）` : '';
-  showToast(`⚡ 「${item['オーディション名']}」を【${item['ステータス']}】${resMsg}に更新しました`);
+  showToast(`⚡ 「${item['オーディション名']}」を【${item['ステータス']}】${resMsg}に更新中...`);
 
   if (hasGasUrl()) {
     try {
+      const nextActionVal = item['アクション'] || '';
       const payload = {
         token: API_TOKEN,
-        action: 'update',
+        mode: 'update',
         id: String(item.ID),
         talentName: item['タレント名'],
         type: item['案件種別'] || 'オーディション',
@@ -1231,20 +1324,36 @@ async function quickUpdateStatus(id, newStatus, newResult) {
         genre: item['ジャンル'],
         deadline: item['締切日'],
         auditionDate: item['オーディション日'],
+        resultDate: item['結果発表'] || item['結果発表日'] || '',
+        releaseDate: item['公開日'] || '',
         status: item['ステータス'],
         owner: item['対応者'] || 'マネージャー',
-        action: item['アクション'] || '',
+        nextAction: nextActionVal,
+        action: nextActionVal,
         result: item['結果'] || '未定',
         notes: item['備考'] || '',
         fileUrl: item['資料リンク'] || ''
       };
-      await fetch(GAS_WEBAPP_URL, {
+      const res = await fetch(GAS_WEBAPP_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain' },
         body: JSON.stringify(payload)
       });
+      const json = await res.json();
+      if (!json.success) {
+        throw new Error(json.error || '更新に失敗しました');
+      }
+      if (json.calendarCleaned > 0) {
+        showToast(`✅ 更新完了（📅 仮予定 ${json.calendarCleaned}件をカレンダーから自動削除）`);
+        loadCalendarData();
+      } else if (isReject) {
+        showToast(`✅ 「${item['オーディション名']}」を不合格・完了に更新しました`);
+      }
     } catch (err) {
-      console.warn('Quick status update error:', err);
+      item['ステータス'] = prevStatus;
+      item['結果'] = prevResult;
+      renderAll();
+      showToast('❌ 更新エラーのため元に戻しました: ' + err.message);
     }
   }
 }
@@ -1610,6 +1719,76 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Load data
   initStatsTabs();
+
+  // Delegated edit button handler (fixes Kanban / List / Works edit buttons)
+  document.addEventListener('click', e => {
+    const editBtn = e.target.closest('.card-edit-btn[data-edit-id]');
+    if (editBtn) {
+      e.stopPropagation();
+      openEditModal(editBtn.dataset.editId);
+    }
+  });
+
+  // Live duplicate check & status/result sync inside Add/Edit Modal
+  document.getElementById('f-talent')?.addEventListener('change', () => checkFormDuplicates());
+  document.getElementById('f-name')?.addEventListener('input', () => checkFormDuplicates());
+  document.getElementById('f-result')?.addEventListener('change', e => {
+    const val = e.target.value;
+    const statusEl = document.getElementById('f-status');
+    if (statusEl && /^(不合格|辞退)/.test(val)) {
+      statusEl.value = '完了';
+    } else if (statusEl && val === '合格' && statusEl.value !== '完了') {
+      statusEl.value = '受注';
+    }
+  });
+  document.getElementById('f-status')?.addEventListener('change', e => {
+    const val = e.target.value;
+    const resultEl = document.getElementById('f-result');
+    if (resultEl && val === '受注' && (resultEl.value === '未定' || resultEl.value === '結果待ち')) {
+      resultEl.value = '合格';
+    }
+  });
+
+  // Keyboard shortcuts (N: new audition, /: focus search, I: inbox drawer, Esc: close overlays)
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      closeInboxDrawer();
+      closeAddModal();
+      closeSalesAddModal();
+      closeSalesEditModal();
+      closeSurveyDetailModal();
+      closeBriefingModal();
+      return;
+    }
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector('.modal-overlay.show')) return;
+
+    const key = e.key.toLowerCase();
+    if (key === 'n') {
+      e.preventDefault();
+      openAddModal();
+    } else if (key === 'i') {
+      e.preventDefault();
+      toggleInboxDrawer();
+    } else if (e.key === '/') {
+      const searchMap = {
+        kanban: 'kanbanSearch',
+        list: 'listSearch',
+        works: 'worksSearch',
+        sales_attack: 'salesSearch',
+        survey: 'surveySearch'
+      };
+      const targetId = searchMap[currentSection];
+      const inputEl = targetId ? document.getElementById(targetId) : null;
+      if (inputEl) {
+        e.preventDefault();
+        inputEl.focus();
+      }
+    }
+  });
+
   loadData();
 });
 
@@ -1626,18 +1805,31 @@ function withToken(url) {
   return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(API_TOKEN);
 }
 
-// ===== Smart Paste & Parse =====
+// ===== Smart Paste & Parse + Duplicate Warning =====
+function setAddModalMode(mode) {
+  addModalMode = mode === 'paste' ? 'paste' : 'form';
+  const section = document.getElementById('smartPasteSection');
+  if (section) section.classList.toggle('hidden', addModalMode !== 'paste');
+  document.querySelectorAll('#modalModeTabs .modal-mode-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === addModalMode);
+  });
+  if (addModalMode === 'paste') {
+    setTimeout(() => document.getElementById('smartPasteInput')?.focus(), 50);
+  }
+}
+
 function toggleSmartPaste() {
-  const body = document.getElementById('smartPasteBody');
-  const btn = document.getElementById('toggleSmartBtn');
-  if (!body) return;
-  const isHidden = body.classList.toggle('hidden');
-  if (btn) btn.textContent = isHidden ? '＋ 開く' : '✕ 閉じる';
+  setAddModalMode(addModalMode === 'paste' ? 'form' : 'paste');
 }
 
 function clearSmartPaste() {
   const input = document.getElementById('smartPasteInput');
   if (input) input.value = '';
+  const summary = document.getElementById('smartParseSummary');
+  if (summary) {
+    summary.innerHTML = '';
+    summary.classList.add('hidden');
+  }
 }
 
 function parseAuditionText(raw) {
@@ -1645,7 +1837,7 @@ function parseAuditionText(raw) {
   const text = raw.trim();
   const res = {};
 
-  // 1. タレント名推定
+  // 1. タレント名推定（在籍タレントのみ）
   const talentMap = {
     '谷口': '谷口彩菜', '彩菜': '谷口彩菜',
     '島田': '島田和奏', '和奏': '島田和奏',
@@ -1653,8 +1845,7 @@ function parseAuditionText(raw) {
     '太田': '太田陽菜', '陽菜': '太田陽菜',
     '寺崎': '寺崎ひな', 'ひな': '寺崎ひな',
     '相馬': '相馬寿樹', '寿樹': '相馬寿樹',
-    '実倉': '実倉萌笑', '萌笑': '実倉萌笑',
-    '吉富': '吉富千桜', '千桜': '吉富千桜'
+    '実倉': '実倉萌笑', '萌笑': '実倉萌笑'
   };
   for (const [key, name] of Object.entries(talentMap)) {
     if (text.includes(key)) {
@@ -1681,98 +1872,318 @@ function parseAuditionText(raw) {
   else if (/バラエティ/i.test(text)) res.genre = 'バラエティ';
   else if (/Web|配信/i.test(text)) res.genre = 'Web';
 
-  // 4. 案件名推定
-  const titleMatch = text.match(/(?:件名|表題|作品名|企画名|案件名|タイトル)[：:\s]+([^\n\r]{4,50})/i);
+  // 4. ステータス / 合否推定
+  if (/スケジュールをお戻し|見送らせて|残念ながら|ご期待に添えず|落選|不合格/i.test(text)) {
+    res.status = '完了';
+    res.result = '不合格';
+  } else if (/辞退|お見送りいたします/i.test(text)) {
+    res.status = '完了';
+    res.result = '辞退';
+  } else if (/決定いたしました|出演決定|ご決定|合格となりました/i.test(text)) {
+    res.status = '受注';
+    res.result = '合格';
+  } else if (/書類通過|一次通過|1次通過|二次|2次|監督選考に残って|最終選考/i.test(text)) {
+    res.status = '2次以降AD';
+    res.result = '結果待ち';
+  } else if (/ご提案させていただき|エントリーいたし|応募いたし/i.test(text)) {
+    res.status = '書類結果待ち';
+    res.result = '結果待ち';
+  } else {
+    res.status = '応募準備';
+    res.result = '未定';
+  }
+
+  // 5. 案件名推定（汎用メール件名タグを除去してから抽出）
+  const genericTagRe = /^(?:(?:Re|Fwd|Fw)\s*[:：]\s*|【(?:新規案件|キャスト募集|出演者募集|出演募集|選考結果のご報告|選考結果|オーディション|打診|募集|急募|GATE|至急|ご案内|重要|お知らせ|案件情報|新規|ご相談|お戻し)】\s*)+/i;
+  const cleanTitle = (s) => String(s || '')
+    .replace(genericTagRe, '')
+    .replace(/[《<][^》>]*?(?:〆切|締切|〆|期限)[^》>]*?[》>]|[(（][^()（）]*?(?:〆切|締切|〆|期限)[^()（）]*?[)）]/g, '')
+    .replace(/^[▼■●◆・\s]+/, '')
+    .trim();
+
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const firstLine = lines[0] || '';
+  const firstLineHadGenericTag = genericTagRe.test(firstLine);
+  const cleanedFirstLine = cleanTitle(firstLine);
+
+  const titleMatch = text.match(/(?:件名|表題|作品名|企画名|案件名|タイトル)[：:\s]+([^\n\r]{3,80})/i);
+  const quoteTitleMatch = text.match(/[『「]([^』」\n]{3,60})[』」]/);
   const contentMatch = text.match(/(?:内容|概要)[：:\s\n\r]+([^\n\r]{4,60})/i);
-  const recruitMatch = text.match(/([^\n\r]{4,40}(?:キャスト募集|出演者募集|モデル募集|オーディション))/i);
-  const bracketMatch = text.match(/[【『「]([^】』」\n]{4,50})[】』」]/);
+  const recruitMatch = text.match(/([^\n\r]{4,50}(?:キャスト募集|出演者募集|モデル募集|オーディション))/i);
 
-  if (titleMatch && titleMatch[1]) {
-    res.auditionName = titleMatch[1].trim();
-  } else if (bracketMatch && bracketMatch[1]) {
-    res.auditionName = bracketMatch[1].trim();
-  } else if (recruitMatch && recruitMatch[1]) {
-    res.auditionName = recruitMatch[1].trim().replace(/^[▼■●◆・\s]+/, '');
+  // 汎用タグ以外の【...】のみ候補化
+  const nonGenericBracket = (() => {
+    const matches = text.matchAll(/【([^】\n]{3,50})】/g);
+    for (const m of matches) {
+      if (!genericTagRe.test(`【${m[1]}】`)) return m[1].trim();
+    }
+    return '';
+  })();
+
+  if (titleMatch && cleanTitle(titleMatch[1])) {
+    res.auditionName = cleanTitle(titleMatch[1]);
+  } else if (firstLineHadGenericTag && cleanedFirstLine.length >= 3) {
+    res.auditionName = cleanedFirstLine;
+  } else if (quoteTitleMatch && quoteTitleMatch[1]) {
+    res.auditionName = quoteTitleMatch[1].trim();
+  } else if (recruitMatch && cleanTitle(recruitMatch[1])) {
+    res.auditionName = cleanTitle(recruitMatch[1]);
+  } else if (nonGenericBracket) {
+    res.auditionName = nonGenericBracket;
   } else if (contentMatch && contentMatch[1]) {
-    let clean = contentMatch[1].trim().replace(/にて.*$/, '').replace(/^[▼■●◆・\s]+/, '');
-    res.auditionName = clean;
+    res.auditionName = cleanTitle(contentMatch[1]).replace(/にて.*$/, '').trim();
   }
 
-  // 5. 締切日推定
-  const deadlineMatch = text.match(/(?:締切|締め切り|〆切|〆|エントリー期限|回答期限|返答期限|提出期限|提出期日|期限)[：:\s]*([0-9]{4}[\/\-\.年])?([0-9]{1,2})[\/\-\.月]([0-9]{1,2})日?/i)
-    || text.match(/([0-9]{1,2})[\/\-\.月]([0-9]{1,2})日?\s*(?:\([日月火水木金土]\))?\s*(?:1[0-9]|2[0-3]|[0-9]):[0-5][0-9]\s*(?:締切|〆切|〆|期限)/i);
+  // 年省略時の年跨ぎ補正（11〜12月時点で1〜2月なら翌年扱い）
+  const inferYear = (yearRaw, monthNum) => {
+    if (yearRaw) return parseInt(String(yearRaw).replace(/[年\/\-\.]/g, ''), 10);
+    const now = new Date();
+    let y = now.getFullYear();
+    if (now.getMonth() >= 10 && monthNum <= 2) y += 1;
+    return y;
+  };
+
+  // 6. 締切日推定（ラベル先行 → 日付先行の順で同一グループ構造）
+  const deadlineMatch =
+    text.match(/(?:応募締切|エントリー期限|回答期限|返答期限|提出期限|提出期日|締切|締め切り|〆切|〆|期限)[：:\s]*((?:20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?/i)
+    || text.match(/((?:20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?[^\n\r]{0,16}?(?:締切|締め切り|〆切|〆|期限)/i);
   if (deadlineMatch) {
-    const year = deadlineMatch[1] ? deadlineMatch[1].replace(/[年\/\-\.]/g, '') : new Date().getFullYear();
-    const month = String(deadlineMatch[2]).padStart(2, '0');
-    const day = String(deadlineMatch[3]).padStart(2, '0');
-    res.deadline = `${year}-${month}-${day}`;
+    const mo = parseInt(deadlineMatch[2], 10);
+    const dy = parseInt(deadlineMatch[3], 10);
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      const year = inferYear(deadlineMatch[1], mo);
+      res.deadline = `${year}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    }
   }
 
-  // 6. オーディション日推定
+  // 7. オーディション日推定（明示的ラベル優先でタイトル内の「オーディション」誤爆を防止）
   const audDates = [];
-  const y = new Date().getFullYear();
-
-  // レンジ表記: 10/19〜10/23
-  const audRangeMatch = text.match(/(?:オーディション日|オーディション|AD日|選考日)[^0-9\n]*([0-9]{1,2})[\/\.月]([0-9]{1,2})(?:日)?\s*[~〜\-]\s*([0-9]{1,2})[\/\.月]?([0-9]{1,2})日?/i);
+  const audRangeMatch = text.match(/(?:オーディション日(?:程)?|AD日(?:程)?|選考日(?:程)?|面談日(?:程)?|審査日(?:程)?)[：:\s]*((?:20\d{2})[\/\-\.年])?(\d{1,2})[\/\-\.月](\d{1,2})日?\s*[~〜\-]\s*(?:(?:20\d{2})[\/\-\.年])?(?:(\d{1,2})[\/\-\.月])?(\d{1,2})日?/i);
   if (audRangeMatch) {
-    const m1 = parseInt(audRangeMatch[1], 10);
-    const d1 = parseInt(audRangeMatch[2], 10);
-    const m2 = audRangeMatch[3] && !audRangeMatch[4] ? m1 : parseInt(audRangeMatch[3] || m1, 10);
-    const d2 = parseInt(audRangeMatch[4] || audRangeMatch[3], 10);
-    for (let d = d1; d <= d2 && d <= d1 + 7; d++) {
-      audDates.push(`${y}-${String(m1).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+    const m1 = parseInt(audRangeMatch[2], 10);
+    const d1 = parseInt(audRangeMatch[3], 10);
+    const d2 = parseInt(audRangeMatch[5], 10);
+    const yr = inferYear(audRangeMatch[1], m1);
+    if (m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= 31) {
+      for (let d = d1; d <= d2 && d <= d1 + 7 && d <= 31; d++) {
+        audDates.push(`${yr}-${String(m1).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+      }
     }
   } else {
-    // 縦並びまたはセクション内の日付
-    const audSecMatch = text.match(/(?:オーディション日|オーディション|AD日|選考日|面談日)[\s\S]{1,200}?(?=(?:▼|【|■|撮影|本番|〆切|締切|期限|回答|返答|$))/i);
-    const targetText = audSecMatch ? audSecMatch[0] : text;
-    const dateRegex = /(?:1[0-2]|0?[1-9])[\/\.月](?:[12][0-9]|3[01]|0?[1-9])日?/g;
-    let m;
-    while ((m = dateRegex.exec(targetText)) !== null) {
-      const parts = m[0].match(/([0-9]{1,2})[\/\.月]([0-9]{1,2})/);
-      if (parts) {
-        const formatted = `${y}-${String(parts[1]).padStart(2, '0')}-${String(parts[2]).padStart(2, '0')}`;
-        if (!audDates.includes(formatted)) {
-          audDates.push(formatted);
-        }
+    const audSecMatch = text.match(/(?:オーディション日(?:程)?|AD日(?:程)?|選考日(?:程)?|面談日(?:程)?|審査日(?:程)?)[：:\s]+[\s\S]{1,180}?(?=(?:\r?\n\s*(?:▼|【|■|撮影|本番|〆切|締切|期限|回答|返答|備考|条件)|$))/i);
+    if (audSecMatch) {
+      const dateRegex = /(?:(20\d{2})[\/\-\.年])?(1[0-2]|0?[1-9])[\/\-\.月]([12][0-9]|3[01]|0?[1-9])日?/g;
+      let m;
+      while ((m = dateRegex.exec(audSecMatch[0])) !== null) {
+        const mo = parseInt(m[2], 10);
+        const dy = parseInt(m[3], 10);
+        const yr = inferYear(m[1], mo);
+        const formatted = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+        if (!audDates.includes(formatted)) audDates.push(formatted);
       }
     }
   }
+  if (audDates.length > 0) res.audDates = audDates;
 
-  if (audDates.length > 0) {
-    res.audDates = audDates;
-  }
-
-  res.action = '書類提出（プロフィール・写真送付）';
+  res.nextAction = res.status === '完了' ? '完了・カレンダー整理'
+    : res.status === '2次以降AD' ? '2次AD日程確認・本人連絡'
+    : '書類提出（プロフィール・写真送付）';
   res.notes = text.length > 350 ? text.substring(0, 350) + '...' : text;
   return res;
 }
 
-function applySmartParse() {
+function normalizeDateForInput(dateStr) {
+  if (!dateStr) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const d = parseDate(dateStr);
+  if (!d) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function flashField(elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.classList.remove('field-auto-filled');
+  void el.offsetWidth;
+  el.classList.add('field-auto-filled');
+}
+
+async function applySmartParse() {
   const input = document.getElementById('smartPasteInput');
+  const btn = document.getElementById('btnApplySmartParse');
   if (!input || !input.value.trim()) {
-    showToast('⚠️ 解析するテキストを入力してください');
+    showToast('⚠️ 解析するテキストを貼り付けてください');
     return;
   }
-  const parsed = parseAuditionText(input.value);
 
-  if (parsed.type) document.getElementById('f-type').value = parsed.type;
-  if (parsed.talentName) document.getElementById('f-talent').value = parsed.talentName;
-  if (parsed.genre) document.getElementById('f-genre').value = parsed.genre;
-  if (parsed.auditionName) document.getElementById('f-name').value = parsed.auditionName;
-  if (parsed.deadline) document.getElementById('f-deadline').value = parsed.deadline;
-  if (parsed.action) document.getElementById('f-action').value = parsed.action;
-  if (parsed.notes) document.getElementById('f-notes').value = parsed.notes;
+  const rawText = input.value.trim();
+  let parsed = null;
+  let serverMatchedId = null;
+  let usedServer = false;
 
-  if (parsed.audDates && parsed.audDates.length > 0) {
-    const auddateList = document.getElementById('auddateList');
-    if (auddateList) {
-      auddateList.innerHTML = '';
-      parsed.audDates.forEach(d => addAudDate(d));
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 解析中...';
+  }
+
+  // バックエンド parse_text が利用可能な場合はハイブリッド解析を優先（未デプロイ時は無音でローカルにフォールバック）
+  if (hasGasUrl() && syncApiAvailable !== false) {
+    try {
+      const json = await fetchWithTimeout(GAS_WEBAPP_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ token: API_TOKEN, mode: 'parse_text', text: rawText })
+      }, 6500);
+      if (json && json.success && json.parsed) {
+        parsed = json.parsed;
+        serverMatchedId = json.matchedAuditionId || null;
+        usedServer = true;
+      }
+    } catch (e) {
+      // サイレントフォールバック
     }
   }
 
-  showToast('🪄 案件情報を自動解析してフォームに反映しました！');
+  if (!parsed) {
+    parsed = parseAuditionText(rawText);
+  }
+
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '⚡ 自動解析してフォームに反映';
+  }
+
+  const chips = [];
+  const setAndFlash = (id, val, label) => {
+    if (!val) return;
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = val;
+    flashField(id);
+    if (label) chips.push(`${label}: ${val}`);
+  };
+
+  setAndFlash('f-type', parsed.type, '種別');
+  setAndFlash('f-talent', normalizeTalentFullName(parsed.talentName || ''), 'タレント');
+  setAndFlash('f-genre', parsed.genre, 'ジャンル');
+  setAndFlash('f-name', parsed.auditionName, '案件名');
+  setAndFlash('f-deadline', normalizeDateForInput(parsed.deadline), '締切');
+  setAndFlash('f-status', parsed.status, 'ステータス');
+  setAndFlash('f-result', parsed.result, '結果');
+  setAndFlash('f-action', parsed.nextAction || parsed.action, null);
+  setAndFlash('f-notes', parsed.notes, null);
+
+  const audDatesList = parsed.audDates
+    || (parsed.auditionDate ? String(parsed.auditionDate).split(',').map(s => normalizeDateForInput(s.trim())).filter(Boolean) : []);
+  if (audDatesList.length > 0) {
+    const auddateList = document.getElementById('auddateList');
+    if (auddateList) {
+      auddateList.innerHTML = '';
+      audDatesList.forEach(d => addAudDate(normalizeDateForInput(d)));
+    }
+    chips.push(`AD日: ${audDatesList.length}件`);
+  }
+
+  const summaryEl = document.getElementById('smartParseSummary');
+  if (summaryEl) {
+    if (chips.length > 0) {
+      summaryEl.innerHTML = `<span class="parse-chip">${usedServer ? '✨ サーバー解析' : '🪄 自動解析'}</span>`
+        + chips.map(c => `<span class="parse-chip">${escapeHtml(c)}</span>`).join('');
+      summaryEl.classList.remove('hidden');
+    } else {
+      summaryEl.classList.add('hidden');
+    }
+  }
+
+  checkFormDuplicates(serverMatchedId);
+  showToast(usedServer ? '✨ 自動解析してフォームに反映しました！' : '🪄 テキストを自動解析してフォームに反映しました！');
+}
+
+function normalizeMatchStr(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\s　「」『』【】（）()・:：\-―_/／]/g, '');
+}
+
+function findDuplicateAuditions(talentName, auditionName, excludeId) {
+  const normTalent = normalizeTalentFullName(talentName || '');
+  const normName = normalizeMatchStr(auditionName || '');
+  if (!normTalent || normName.length < 3) return [];
+
+  return allData.filter(d => {
+    if (excludeId && String(d.ID) === String(excludeId)) return false;
+    const dt = normalizeTalentFullName(d['タレント名'] || '');
+    if (dt !== normTalent) return false;
+    const dn = normalizeMatchStr(d['オーディション名'] || '');
+    if (!dn) return false;
+    if (dn === normName) return true;
+    if (dn.length >= 4 && normName.length >= 4 && (dn.includes(normName) || normName.includes(dn))) return true;
+    return false;
+  });
+}
+
+function checkFormDuplicates(hintMatchedId) {
+  const banner = document.getElementById('duplicateWarningBanner');
+  if (!banner) return;
+
+  const talent = document.getElementById('f-talent')?.value || '';
+  const name = document.getElementById('f-name')?.value || '';
+
+  let matches = findDuplicateAuditions(talent, name, editingId);
+  if (hintMatchedId && !editingId) {
+    const hinted = allData.find(d => String(d.ID) === String(hintMatchedId));
+    if (hinted && !matches.some(m => String(m.ID) === String(hinted.ID))) {
+      matches = [hinted, ...matches];
+    }
+  }
+
+  if (matches.length === 0) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  banner.classList.remove('hidden');
+  banner.innerHTML = `
+    <div class="dup-warn-title">⚠️ 重複注意：同じタレントの類似案件が既に登録されています（新規作成せず上書き更新を推奨）</div>
+    ${matches.slice(0, 2).map(m => `
+      <div class="dup-warn-item">
+        <div>
+          <strong>#${escapeHtml(m.ID)} ${escapeHtml(m['オーディション名'])}</strong>
+          <span class="dup-warn-meta">ステータス: ${escapeHtml(m['ステータス'] || '-')} / 結果: ${escapeHtml(m['結果'] || '未定')} / 〆切: ${escapeHtml(fmtDate(m['締切日']))}</span>
+        </div>
+        <button type="button" class="btn-switch-upsert" onclick="switchModalToUpdateExisting('${escapeHtml(m.ID)}')">🔄 上書き更新モードに切替</button>
+      </div>
+    `).join('')}
+  `;
+}
+
+function switchModalToUpdateExisting(id) {
+  const existing = allData.find(d => String(d.ID) === String(id));
+  if (!existing) return;
+  editingId = String(existing.ID);
+  const modalTitle = document.getElementById('modalTitle');
+  if (modalTitle) modalTitle.textContent = `✏️ 既存案件を上書き更新 (ID #${existing.ID})`;
+  const submitText = document.getElementById('submitText');
+  if (submitText) submitText.textContent = '上書き更新する';
+
+  // 未入力の項目のみ既存値から補完
+  if (!document.getElementById('f-genre').value && existing['ジャンル']) {
+    document.getElementById('f-genre').value = existing['ジャンル'];
+  }
+  if (!document.getElementById('f-deadline').value && existing['締切日']) {
+    document.getElementById('f-deadline').value = normalizeDateForInput(existing['締切日']);
+  }
+  if (!document.getElementById('f-notes').value && existing['備考']) {
+    document.getElementById('f-notes').value = existing['備考'];
+  }
+
+  const banner = document.getElementById('duplicateWarningBanner');
+  if (banner) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+  }
+  showToast(`🔄 ID #${existing.ID} の上書き更新モードに切り替えました（重複行は作成されません）`);
 }
 
 // ===== Modal =====
@@ -1782,19 +2193,27 @@ let driveFilesCache = [];
 
 let editingId = null;
 
-function openAddModal() {
+function openAddModal(initialMode = 'form') {
   editingId = null;
+  editingInboxId = null;
   const modalTitle = document.getElementById('modalTitle');
   if (modalTitle) modalTitle.textContent = '＋ 新規案件登録';
+  const submitText = document.getElementById('submitText');
+  if (submitText) submitText.textContent = '追加する';
   document.getElementById('addForm').reset();
   clearFile();
-  
+  clearSmartPaste();
+  setAddModalMode(initialMode);
+
+  const dupBanner = document.getElementById('duplicateWarningBanner');
+  if (dupBanner) { dupBanner.classList.add('hidden'); dupBanner.innerHTML = ''; }
+
   // オーディション日入力エリアのリセット
   const list = document.getElementById('auddateList');
   if (list) {
     list.innerHTML = '<div class="auddate-row"><input type="date" class="auddate-input"><button type="button" class="auddate-remove" onclick="removeAudDate(this)" title="削除">✕</button></div>';
   }
-  
+
   selectedDriveFile = null;
   switchFileTab('upload');
   document.getElementById('addModal').classList.add('show');
@@ -1803,36 +2222,34 @@ function openAddModal() {
 
 function openEditModal(id) {
   editingId = id;
+  editingInboxId = null;
   const item = allData.find(d => String(d.ID) === String(id));
   if (!item) {
     showToast('⚠️ 編集対象のデータが見つかりません');
     return;
   }
-  
+
   const modalTitle = document.getElementById('modalTitle');
-  if (modalTitle) modalTitle.textContent = '✏️ 案件情報の編集';
+  if (modalTitle) modalTitle.textContent = `✏️ 案件情報の編集 (ID #${item.ID})`;
+  const submitText = document.getElementById('submitText');
+  if (submitText) submitText.textContent = '上書き更新する';
   document.getElementById('addForm').reset();
   clearFile();
+  clearSmartPaste();
+  setAddModalMode('form');
   selectedDriveFile = null;
   switchFileTab('upload');
-  
+
+  const dupBanner = document.getElementById('duplicateWarningBanner');
+  if (dupBanner) { dupBanner.classList.add('hidden'); dupBanner.innerHTML = ''; }
+
   // 値をフォームに設定
   document.getElementById('f-type').value = item['案件種別'] || 'オーディション';
   document.getElementById('f-talent').value = item['タレント名'] || '';
   document.getElementById('f-name').value = item['オーディション名'] || '';
   document.getElementById('f-genre').value = item['ジャンル'] || '';
-  
-  const formatInputDate = (dateStr) => {
-    const d = parseDate(dateStr);
-    if (!d) return '';
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
-  
-  document.getElementById('f-deadline').value = formatInputDate(item['締切日']);
-  
+  document.getElementById('f-deadline').value = normalizeDateForInput(item['締切日']);
+
   // オーディション日 (複数日程)
   const auddateList = document.getElementById('auddateList');
   if (auddateList) {
@@ -1843,18 +2260,25 @@ function openEditModal(id) {
       addAudDate('');
     } else {
       audDates.forEach(dStr => {
-        addAudDate(formatInputDate(dStr));
+        addAudDate(normalizeDateForInput(dStr));
       });
     }
   }
-  
-  document.getElementById('f-result-date').value = formatInputDate(item['結果発表']);
-  document.getElementById('f-release-date').value = formatInputDate(item['公開日']);
+
+  document.getElementById('f-result-date').value = normalizeDateForInput(item['結果発表'] || item['結果発表日']);
+  document.getElementById('f-release-date').value = normalizeDateForInput(item['公開日']);
   document.getElementById('f-status').value = item['ステータス'] || '情報収集';
+  const resultEl = document.getElementById('f-result');
+  if (resultEl) {
+    const curRes = (item['結果'] || '未定').trim();
+    resultEl.value = ['未定', '結果待ち', '合格', '不合格', '辞退'].includes(curRes)
+      ? curRes
+      : (curRes.startsWith('不合格') ? '不合格' : curRes.startsWith('辞退') ? '辞退' : '未定');
+  }
   document.getElementById('f-owner').value = item['対応者'] || 'マネージャー';
   document.getElementById('f-action').value = item['アクション'] || '';
   document.getElementById('f-notes').value = item['備考'] || '';
-  
+
   document.getElementById('addModal').classList.add('show');
   document.body.style.overflow = 'hidden';
 }
@@ -1864,10 +2288,12 @@ function closeAddModal() {
   document.body.style.overflow = '';
   document.getElementById('addForm').reset();
   clearFile();
+  clearSmartPaste();
   selectedDriveFile = null;
   driveFilesCache = [];
   switchFileTab('upload');
   editingId = null;
+  editingInboxId = null;
 }
 
 // ===== Drive File Picker =====
@@ -1935,14 +2361,7 @@ function selectDriveFile(id, name, url) {
   renderDriveFiles(driveFilesCache);
 }
 
-// ESCキーでモーダルを閉じる
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    closeAddModal();
-    closeSalesAddModal();
-    closeSalesEditModal();
-  }
-});
+// (ESCハンドラはDOMContentLoaded内のショートカット管理へ統合)
 
 // ===== File Drop Zone =====
 function initFileDropZone() {
@@ -1992,8 +2411,9 @@ async function handleAddSubmit(e) {
   const btn = document.getElementById('submitBtn');
   const text = document.getElementById('submitText');
   const spinner = document.getElementById('submitSpinner');
+  const isEditing = Boolean(editingId);
   btn.disabled = true;
-  text.textContent = '送信中...';
+  text.textContent = isEditing ? '更新中...' : '送信中...';
   spinner.classList.remove('hidden');
 
   const deadlineRaw = document.getElementById('f-deadline').value;
@@ -2003,9 +2423,14 @@ async function handleAddSubmit(e) {
     .filter(v => v)
     .map(v => v.replace(/-/g, '/'));
   const audDate = audDates.join(', ');
+  const nextActionVal = document.getElementById('f-action').value;
+  const resultVal = document.getElementById('f-result')?.value || '未定';
+  const isReject = /^(不合格|落選|辞退|見送り)/.test(resultVal);
+  const statusVal = isReject ? '完了' : document.getElementById('f-status').value;
 
   const formData = {
     token: API_TOKEN,
+    mode: isEditing ? 'update' : 'upsert',
     type: document.getElementById('f-type').value,
     talentName: document.getElementById('f-talent').value,
     auditionName: document.getElementById('f-name').value,
@@ -2014,16 +2439,16 @@ async function handleAddSubmit(e) {
     auditionDate: audDate,
     resultDate: (document.getElementById('f-result-date').value || '').replace(/-/g, '/'),
     releaseDate: (document.getElementById('f-release-date').value || '').replace(/-/g, '/'),
-    status: document.getElementById('f-status').value,
+    status: statusVal,
     owner: document.getElementById('f-owner').value,
-    action: document.getElementById('f-action').value,
-    result: document.getElementById('f-status').value === '受注' ? '合格' : '未定',
+    nextAction: nextActionVal,
+    action: nextActionVal,
+    result: statusVal === '受注' && resultVal === '未定' ? '合格' : resultVal,
     notes: document.getElementById('f-notes').value,
   };
 
-  if (editingId) {
-    formData.action = 'update';
-    formData.id = editingId;
+  if (isEditing) {
+    formData.id = String(editingId);
   }
 
   // Driveから選択したファイルを優先
@@ -2041,52 +2466,85 @@ async function handleAddSubmit(e) {
     }
   }
 
+  const shouldSyncCal = document.getElementById('f-sync-cal')?.checked;
+
   try {
+    let serverUpdated = isEditing;
+    let serverHandledCal = false;
+
     if (hasGasUrl()) {
-      // GAS WebAppに送信
+      let postBody = formData;
+      // Inboxレビューから開いた場合は atomic に approve + overrides で反映
+      if (editingInboxId && syncApiAvailable) {
+        postBody = {
+          token: API_TOKEN,
+          mode: 'inbox_action',
+          inboxId: editingInboxId,
+          decision: 'approve',
+          syncCalendar: Boolean(shouldSyncCal),
+          overrides: { ...formData, id: editingId || undefined }
+        };
+      }
+
       const res = await fetch(GAS_WEBAPP_URL, {
         method: 'POST',
-        body: JSON.stringify(formData),
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(postBody),
       });
       const result = await res.json();
       if (result.success) {
-        showToast(editingId ? '✅ スプレッドシートを更新しました！' : '✅ スプレッドシートに追加しました！');
+        const finalId = result.auditionId || result.id;
         if (result.fileUrl) formData.fileUrl = result.fileUrl;
-        if (result.id && !editingId) formData.id = result.id;
+        if (finalId && !editingId) formData.id = String(finalId);
+        if (result.updated) serverUpdated = true;
+        if (editingInboxId) serverHandledCal = true;
+
+        const calMsg = result.calendarCleaned > 0
+          ? `（📅 仮予定 ${result.calendarCleaned}件を自動削除）`
+          : '';
+        showToast((serverUpdated ? '✅ スプレッドシートを上書き更新しました！' : '✅ スプレッドシートに登録しました！') + calMsg);
+
+        if (editingInboxId) {
+          loadInboxItems(inboxTab);
+          loadSyncStatusAndInbox();
+        }
       } else {
         throw new Error(result.error || '送信失敗');
       }
     } else {
-      // GAS未設定: ローカルデータに直接追加
-      showToast(editingId ? '📝 ローカルデータを更新しました' : '📝 ローカルデータに追加しました（GAS WebApp URLを設定するとスプシ連携可能）');
+      showToast(isEditing ? '📝 ローカルデータを更新しました' : '📝 ローカルデータに追加しました');
     }
 
-    // ローカルデータにも即時反映
+    // ローカルデータにも即時Upsert反映（重複行を作らない）
     const today = new Date();
     const todayStr = `${today.getFullYear()}/${today.getMonth()+1}/${today.getDate()}`;
-    if (editingId) {
-      const idx = allData.findIndex(d => String(d.ID) === String(editingId));
-      if (idx !== -1) {
-        const existing = allData[idx];
-        allData[idx] = {
-          ...existing,
-          案件種別: formData.type || 'オーディション',
-          タレント名: formData.talentName,
-          オーディション名: formData.auditionName,
-          ジャンル: formData.genre,
-          締切日: formData.deadline,
-          オーディション日: formData.auditionDate,
-          結果発表: formData.resultDate,
-          公開日: formData.releaseDate,
-          ステータス: formData.status,
-          対応者: formData.owner,
-          アクション: formData.action,
-          結果: formData.result,
-          備考: formData.notes,
-          更新日: todayStr,
-          資料リンク: formData.fileUrl || existing['資料リンク'] || '',
-        };
-      }
+    const matchTargetId = editingId || formData.id;
+    let idx = matchTargetId ? allData.findIndex(d => String(d.ID) === String(matchTargetId)) : -1;
+    if (idx === -1) {
+      const dups = findDuplicateAuditions(formData.talentName, formData.auditionName);
+      if (dups.length > 0) idx = allData.findIndex(d => String(d.ID) === String(dups[0].ID));
+    }
+
+    if (idx !== -1) {
+      const existing = allData[idx];
+      allData[idx] = {
+        ...existing,
+        案件種別: formData.type || 'オーディション',
+        タレント名: formData.talentName,
+        オーディション名: formData.auditionName,
+        ジャンル: formData.genre,
+        締切日: formData.deadline,
+        オーディション日: formData.auditionDate,
+        結果発表: formData.resultDate,
+        公開日: formData.releaseDate,
+        ステータス: formData.status,
+        対応者: formData.owner,
+        アクション: formData.nextAction,
+        結果: formData.result,
+        備考: formData.notes,
+        更新日: todayStr,
+        資料リンク: formData.fileUrl || existing['資料リンク'] || '',
+      };
     } else {
       allData.push({
         ID: String(formData.id || allData.length + 1),
@@ -2100,7 +2558,7 @@ async function handleAddSubmit(e) {
         公開日: formData.releaseDate,
         ステータス: formData.status,
         対応者: formData.owner,
-        アクション: formData.action,
+        アクション: formData.nextAction,
         結果: formData.result,
         備考: formData.notes,
         登録日: todayStr,
@@ -2109,13 +2567,14 @@ async function handleAddSubmit(e) {
       });
     }
     renderAll();
-    
-    // カレンダー自動連携
-    const shouldSyncCal = document.getElementById('f-sync-cal')?.checked;
-    if (shouldSyncCal && hasGasUrl()) {
+
+    // カレンダー自動連携（不合格時は仮予定を作成しない）
+    if (shouldSyncCal && hasGasUrl() && !isReject && !serverHandledCal) {
       syncAuditionToCalendar(formData);
+    } else if (isReject && hasGasUrl()) {
+      loadCalendarData();
     }
-    
+
     closeAddModal();
 
   } catch (err) {
@@ -2123,7 +2582,7 @@ async function handleAddSubmit(e) {
     showToast('❌ エラー: ' + err.message);
   } finally {
     btn.disabled = false;
-    text.textContent = '追加する';
+    text.textContent = editingId ? '上書き更新する' : '追加する';
     spinner.classList.add('hidden');
   }
   return false;
@@ -2142,10 +2601,11 @@ async function syncAuditionToCalendar(data) {
         const dStr = `${parts[0]}-${String(parts[1]).padStart(2, '0')}-${String(parts[2]).padStart(2, '0')}`;
         await fetch(GAS_WEBAPP_URL, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'text/plain' },
           body: JSON.stringify({
             token: API_TOKEN,
             action: 'create_allday_event',
+            talentName: data.talentName,
             calendarId: calId,
             summary: `【締切】${data.talentName}：${data.auditionName} 書類〆切`,
             date: dStr
@@ -2162,10 +2622,11 @@ async function syncAuditionToCalendar(data) {
           const dStr = `${parts[0]}-${String(parts[1]).padStart(2, '0')}-${String(parts[2]).padStart(2, '0')}`;
           await fetch(GAS_WEBAPP_URL, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'text/plain' },
             body: JSON.stringify({
               token: API_TOKEN,
               action: 'create_allday_event',
+              talentName: data.talentName,
               calendarId: calId,
               summary: `【仮】${data.talentName}：${data.auditionName} オーディション候補日`,
               date: dStr
@@ -4482,10 +4943,10 @@ function renderWeeklyReport() {
   const activeReports = talentReports.filter(r => r.hasMovement);
   const displayReports = weeklyActiveOnly ? activeReports : talentReports;
 
-  // 1. メインダッシュボード上部のクイックハイライトバナー描画
+  // 1. メインダッシュボード上部のクイックハイライトバナー描画（コンパクト4件表示）
   const dashBanner = document.getElementById('dashWeeklyHighlightBanner');
   if (dashBanner) {
-    const previewList = activeReports.slice(0, 6);
+    const previewList = activeReports.slice(0, 4);
     const previewRowsHtml = previewList.length > 0
       ? previewList.map(r => {
           const c = talentColor(r.talent);
@@ -4662,4 +5123,471 @@ function renderWeeklyReport() {
     </div>`;
   }).join('');
   renderWeeklyAutoExpiredBanner();
+}
+
+// ============================================================
+// 自動同期ステータスバー & 自動検知レビュー (Inbox Drawer)
+// ============================================================
+function formatSyncTime(isoStr) {
+  if (!isoStr) return '未同期';
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return String(isoStr);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return sameDay ? `${hh}:${mm}` : `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function updateSyncStatusBarUI() {
+  const dot = document.getElementById('syncDot');
+  const textEl = document.getElementById('syncStatusText');
+  const subEl = document.getElementById('syncStatusSub');
+  const badgeEl = document.getElementById('inboxPendingBadge');
+  const inboxBtn = document.getElementById('btnOpenInbox');
+  const syncBtn = document.getElementById('btnSyncNow');
+  const syncIcon = document.getElementById('syncNowIcon');
+  const syncLabel = document.getElementById('syncNowLabel');
+
+  if (syncBtn) syncBtn.disabled = isManualSyncing;
+  if (syncIcon) syncIcon.classList.toggle('spinning', isManualSyncing);
+  if (syncLabel) syncLabel.textContent = isManualSyncing ? '同期中...' : 'メール/フォーム今すぐ同期';
+
+  const pendingCount = Number(syncStatusData.pendingCount || inboxCounts.pending || 0);
+  if (badgeEl) {
+    badgeEl.textContent = String(pendingCount);
+    badgeEl.classList.toggle('hidden', pendingCount <= 0);
+  }
+  if (inboxBtn) {
+    inboxBtn.classList.toggle('has-pending', pendingCount > 0);
+  }
+
+  if (!dot || !textEl) return;
+
+  if (isManualSyncing) {
+    dot.className = 'sync-dot syncing';
+    textEl.textContent = 'メール・フォームを同期中...';
+    if (subEl) subEl.textContent = '';
+    return;
+  }
+
+  if (syncApiAvailable === false) {
+    dot.className = 'sync-dot standby';
+    textEl.textContent = 'GAS更新デプロイ後に自動同期が有効になります';
+    if (subEl) subEl.textContent = '（手動テキスト貼り付け登録・スプシ再読込は現在も利用可能）';
+    return;
+  }
+
+  if (syncApiAvailable === null) {
+    dot.className = 'sync-dot standby';
+    textEl.textContent = '同期状態を確認中...';
+    if (subEl) subEl.textContent = '';
+    return;
+  }
+
+  dot.className = pendingCount > 0 ? 'sync-dot pending' : 'sync-dot synced';
+  const timeStr = formatSyncTime(syncStatusData.lastSyncedAt);
+  textEl.textContent = `最終同期: ${timeStr}（メール/フォーム）`;
+  if (subEl) {
+    const s = syncStatusData.lastSummary;
+    const parts = [];
+    if (syncStatusData.autoSyncEnabled) parts.push('自動監視ON');
+    if (s && typeof s.emailsScanned === 'number') parts.push(`メール${s.emailsScanned}件確認`);
+    if (pendingCount > 0) parts.push(`未承認 ${pendingCount}件`);
+    subEl.textContent = parts.length ? `｜${parts.join('・')}` : '';
+  }
+}
+
+async function loadSyncStatusAndInbox() {
+  updateSyncStatusBarUI();
+  if (!hasGasUrl()) {
+    syncApiAvailable = false;
+    updateSyncStatusBarUI();
+    return;
+  }
+
+  try {
+    const json = await fetchWithTimeout(withToken(GAS_WEBAPP_URL + '?action=sync_status'), {}, 9000);
+    if (json && json.success === true && ('pendingCount' in json || 'lastSyncedAt' in json)) {
+      syncApiAvailable = true;
+      syncStatusData = {
+        lastSyncedAt: json.lastSyncedAt || null,
+        autoSyncEnabled: Boolean(json.autoSyncEnabled),
+        pendingCount: Number(json.pendingCount || 0),
+        appliedCount: Number(json.appliedCount || 0),
+        dismissedCount: Number(json.dismissedCount || 0),
+        lastSummary: json.lastSummary || null
+      };
+      inboxCounts = {
+        pending: syncStatusData.pendingCount,
+        applied: syncStatusData.appliedCount,
+        dismissed: syncStatusData.dismissedCount
+      };
+      updateInboxTabCountsUI();
+      updateSyncStatusBarUI();
+      if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
+        loadInboxItems(inboxTab);
+      }
+      return;
+    }
+  } catch (e) {
+    // GAS未デプロイ・タイムアウト時は静かにスタンバイ表示へ
+  }
+
+  syncApiAvailable = false;
+  updateSyncStatusBarUI();
+}
+
+function updateInboxTabCountsUI() {
+  const elP = document.getElementById('inboxCountPending');
+  const elA = document.getElementById('inboxCountApplied');
+  const elD = document.getElementById('inboxCountDismissed');
+  if (elP) elP.textContent = String(inboxCounts.pending || 0);
+  if (elA) elA.textContent = String(inboxCounts.applied || 0);
+  if (elD) elD.textContent = String(inboxCounts.dismissed || 0);
+}
+
+async function loadInboxItems(status = inboxTab) {
+  const bodyEl = document.getElementById('inboxList');
+  if (syncApiAvailable === false) {
+    renderInboxDrawer();
+    return;
+  }
+  if (bodyEl) {
+    bodyEl.innerHTML = '<div class="empty-state"><div class="empty-icon">⏳</div><p>自動検知キューを読み込み中...</p></div>';
+  }
+  if (!hasGasUrl()) {
+    syncApiAvailable = false;
+    renderInboxDrawer();
+    return;
+  }
+
+  try {
+    const url = withToken(`${GAS_WEBAPP_URL}?action=inbox&status=${encodeURIComponent(status)}`);
+    const json = await fetchWithTimeout(url, {}, 10000);
+    if (json && json.success === true && Array.isArray(json.items)) {
+      syncApiAvailable = true;
+      inboxItems = json.items;
+      if (json.counts) {
+        inboxCounts = {
+          pending: Number(json.counts.pending || 0),
+          applied: Number(json.counts.applied || 0),
+          dismissed: Number(json.counts.dismissed || 0)
+        };
+        syncStatusData.pendingCount = inboxCounts.pending;
+      } else if (status === 'pending') {
+        inboxCounts.pending = inboxItems.length;
+        syncStatusData.pendingCount = inboxItems.length;
+      }
+      updateInboxTabCountsUI();
+      updateSyncStatusBarUI();
+      renderInboxDrawer();
+      return;
+    }
+  } catch (e) {
+    // サイレントフォールバック
+  }
+
+  syncApiAvailable = false;
+  updateSyncStatusBarUI();
+  renderInboxDrawer();
+}
+
+async function triggerManualSync() {
+  if (isManualSyncing) return;
+  isManualSyncing = true;
+  updateSyncStatusBarUI();
+
+  let syncedViaApi = false;
+  let summaryMsg = '';
+
+  if (hasGasUrl()) {
+    try {
+      const json = await fetchWithTimeout(GAS_WEBAPP_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ token: API_TOKEN, mode: 'sync_now', days: 7 })
+      }, 25000);
+
+      if (json && json.success === true && ('emailsScanned' in json || 'pendingCount' in json || 'syncedAt' in json)) {
+        syncedViaApi = true;
+        syncApiAvailable = true;
+        syncStatusData.lastSyncedAt = json.syncedAt || new Date().toISOString();
+        if (typeof json.pendingCount === 'number') {
+          syncStatusData.pendingCount = json.pendingCount;
+          inboxCounts.pending = json.pendingCount;
+        }
+        syncStatusData.lastSummary = {
+          emailsScanned: Number(json.emailsScanned || 0),
+          formsScanned: Number(json.formsScanned || 0),
+          autoApplied: Number(json.autoApplied || 0),
+          pending: Number(json.pendingAdded || 0)
+        };
+        summaryMsg = `🔄 同期完了（メール${json.emailsScanned || 0}件確認・新規検知${json.pendingAdded || 0}件・自動反映${json.autoApplied || 0}件）`;
+      }
+    } catch (e) {
+      // 未デプロイ時はシート再読込のみにフォールバック
+    }
+  }
+
+  await reloadSheetData();
+  loadCalendarData();
+
+  isManualSyncing = false;
+  if (!syncedViaApi && syncApiAvailable === null) {
+    syncApiAvailable = false;
+  }
+  updateInboxTabCountsUI();
+  updateSyncStatusBarUI();
+
+  if (syncedViaApi) {
+    showToast(summaryMsg);
+    if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
+      loadInboxItems(inboxTab);
+    }
+  } else {
+    showToast('🔄 スプレッドシートの最新データを再読込しました');
+  }
+}
+
+function openInboxDrawer() {
+  document.getElementById('syncInboxOverlay')?.classList.add('show');
+  document.getElementById('syncInboxDrawer')?.classList.add('show');
+  document.body.style.overflow = 'hidden';
+  if (syncApiAvailable === false) {
+    renderInboxDrawer();
+  } else {
+    loadInboxItems(inboxTab);
+  }
+}
+
+function closeInboxDrawer() {
+  document.getElementById('syncInboxOverlay')?.classList.remove('show');
+  document.getElementById('syncInboxDrawer')?.classList.remove('show');
+  if (!document.querySelector('.modal-overlay.show')) {
+    document.body.style.overflow = '';
+  }
+}
+
+function toggleInboxDrawer() {
+  if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
+    closeInboxDrawer();
+  } else {
+    openInboxDrawer();
+  }
+}
+
+function setInboxTab(tab) {
+  inboxTab = tab;
+  document.querySelectorAll('#inboxTabs .inbox-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.inboxTab === tab);
+  });
+  loadInboxItems(tab);
+}
+
+function renderInboxDrawer() {
+  const bodyEl = document.getElementById('inboxList');
+  const approveAllBtn = document.getElementById('btnApproveAllInbox');
+  if (!bodyEl) return;
+
+  if (syncApiAvailable === false) {
+    if (approveAllBtn) approveAllBtn.classList.add('hidden');
+    bodyEl.innerHTML = `
+      <div class="inbox-standby-card">
+        <h3>📡 自動検知キューは待機中です</h3>
+        <p>GASバックエンドの更新デプロイ後に、Gmailのオーディション打診・合否メールおよびGoogleフォームからの入力が自動でここへ届き、1クリックで承認・上書き反映できるようになります。</p>
+        <p>今すぐ案件を登録したい場合は、テキスト貼り付け自動入力（重複チェック付き）をご利用いただけます。</p>
+        <div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDrawer();openAddModal('paste');">🪄 テキスト貼り付けで案件登録</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const list = Array.isArray(inboxItems) ? inboxItems : [];
+  if (approveAllBtn) {
+    approveAllBtn.classList.toggle('hidden', inboxTab !== 'pending' || list.length < 2);
+  }
+
+  if (list.length === 0) {
+    const emptyMsg = inboxTab === 'pending'
+      ? '未承認の自動検知アイテムはありません'
+      : inboxTab === 'applied'
+        ? '反映済の自動検知ログはまだありません'
+        : '却下済のアイテムはありません';
+    bodyEl.innerHTML = `<div class="empty-state"><div class="empty-icon">✨</div><p>${escapeHtml(emptyMsg)}</p></div>`;
+    return;
+  }
+
+  bodyEl.innerHTML = list.map(item => {
+    const id = escapeHtml(item.id || '');
+    const source = item.source === 'form' ? 'form' : 'gmail';
+    const sourceLabel = source === 'form' ? '📝 フォーム' : '📧 Gmail';
+    const resStr = String(item.result || '');
+    const isFail = /^(不合格|落選|辞退|見送り)/.test(resStr);
+    const isPass = resStr === '合格' || item.status === '受注';
+    const typeLabel = item.changeType === 'result'
+      ? (isFail ? '🚨 不合格/辞退通知' : isPass ? '🎉 合格通知' : '🎯 選考結果')
+      : item.changeType === 'update' ? '🔄 進捗更新' : '🆕 新規打診';
+    const typeCls = isFail ? 'type-result-fail' : isPass ? 'type-result-pass' : '';
+    const confStr = item.confidence ? `信頼度 ${escapeHtml(String(item.confidence))}` : '';
+    const reviewSt = item.reviewStatus || inboxTab;
+    const cardCls = reviewSt === 'applied' ? 'status-applied' : reviewSt === 'dismissed' ? 'status-dismissed' : '';
+
+    const localDups = !item.matchedAuditionId ? findDuplicateAuditions(item.talentName, item.auditionName) : [];
+    const matchedId = item.matchedAuditionId || (localDups[0] ? localDups[0].ID : '');
+    const existingSnap = item.existingSnapshot || (matchedId ? allData.find(d => String(d.ID) === String(matchedId)) : null);
+    const prevStatus = existingSnap ? (existingSnap.status || existingSnap['ステータス'] || '') : '';
+    const diffText = prevStatus && item.status && prevStatus !== item.status
+      ? `（${escapeHtml(prevStatus)} → ${escapeHtml(item.status)}）`
+      : '';
+
+    const matchHtml = matchedId
+      ? `<div class="inbox-match-bar is-update"><span>🔗 既存案件 #${escapeHtml(matchedId)} を上書き更新${diffText}</span><span>重複なし</span></div>`
+      : `<div class="inbox-match-bar is-create"><span>✨ 新規案件として登録</span><span>Upsert保護</span></div>`;
+
+    const snippetText = item.rawSnippet || item.summary || '';
+    const actionBtns = reviewSt === 'pending'
+      ? `<div class="inbox-card-actions">
+          <button type="button" class="btn btn-secondary btn-xs" onclick="handleInboxDecision('${id}', 'dismiss')">✕ 却下</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="openInboxItemInEditModal('${id}')">✏️ 編集して反映</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="handleInboxDecision('${id}', 'approve')">✅ 承認して反映</button>
+        </div>`
+      : '';
+
+    return `<div class="inbox-card ${cardCls}">
+      <div class="inbox-card-top">
+        <div class="inbox-badges">
+          <span class="inbox-source-badge inbox-source-${source}">${sourceLabel}</span>
+          <span class="inbox-type-badge ${typeCls}">${typeLabel}</span>
+          ${confStr ? `<span class="inbox-confidence">${confStr}</span>` : ''}
+        </div>
+        <span class="inbox-time">${escapeHtml(formatSyncTime(item.detectedAt))}</span>
+      </div>
+      ${matchHtml}
+      <div class="inbox-card-heading">
+        ${item.talentName ? `<span class="talent-badge-sm" style="background:${talentColor(item.talentName)}">${escapeHtml(item.talentName)}</span>` : ''}
+        <span class="inbox-card-title">${escapeHtml(item.auditionName || '（案件名未設定）')}</span>
+      </div>
+      <div class="inbox-fields-grid">
+        <div><span class="inbox-field-lbl">ステータス:</span>${escapeHtml(item.status || '-')}</div>
+        <div><span class="inbox-field-lbl">結果:</span>${escapeHtml(item.result || '未定')}</div>
+        <div><span class="inbox-field-lbl">締切:</span>${escapeHtml(item.deadline || '-')}</div>
+        <div><span class="inbox-field-lbl">AD日:</span>${escapeHtml(item.auditionDate || '-')}</div>
+        ${(item.nextAction || item.action) ? `<div style="grid-column:1/-1"><span class="inbox-field-lbl">次アクション:</span>${escapeHtml(item.nextAction || item.action)}</div>` : ''}
+      </div>
+      ${(item.emailSubject || snippetText) ? `<div class="inbox-snippet">
+        ${item.emailSubject ? `<div class="inbox-snippet-subject">件名: ${escapeHtml(item.emailSubject)}</div>` : ''}
+        <div>${escapeHtml(snippetText)}</div>
+      </div>` : ''}
+      ${actionBtns}
+    </div>`;
+  }).join('');
+}
+
+async function handleInboxDecision(inboxId, decision) {
+  if (!hasGasUrl()) return;
+  try {
+    const json = await fetchWithTimeout(GAS_WEBAPP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({
+        token: API_TOKEN,
+        mode: 'inbox_action',
+        inboxId: String(inboxId),
+        decision: decision,
+        syncCalendar: true
+      })
+    }, 15000);
+    if (!json || !json.success) {
+      throw new Error((json && json.error) || '処理に失敗しました');
+    }
+    if (decision === 'approve') {
+      const calMsg = json.calendarCleaned > 0 ? `（📅 仮予定 ${json.calendarCleaned}件を自動削除）` : '';
+      showToast(`✅ 自動検知アイテムを承認・反映しました！${calMsg}`);
+      await reloadSheetData();
+      loadCalendarData();
+    } else {
+      showToast('🗑️ 自動検知アイテムを却下しました');
+    }
+    await loadInboxItems(inboxTab);
+    loadSyncStatusAndInbox();
+  } catch (err) {
+    showToast('❌ エラー: ' + err.message);
+  }
+}
+
+async function approveAllPendingInbox() {
+  const ids = (inboxItems || []).filter(x => (x.reviewStatus || inboxTab) === 'pending').map(x => String(x.id));
+  if (ids.length === 0 || !hasGasUrl()) return;
+  try {
+    showToast(`⏳ ${ids.length}件を一括承認・反映中...`);
+    const json = await fetchWithTimeout(GAS_WEBAPP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({
+        token: API_TOKEN,
+        mode: 'inbox_action',
+        inboxIds: ids,
+        decision: 'approve',
+        syncCalendar: true
+      })
+    }, 25000);
+    if (!json || !json.success) {
+      throw new Error((json && json.error) || '一括承認に失敗しました');
+    }
+    showToast(`✅ ${ids.length}件を一括承認して反映しました！`);
+    await reloadSheetData();
+    loadCalendarData();
+    await loadInboxItems(inboxTab);
+    loadSyncStatusAndInbox();
+  } catch (err) {
+    showToast('❌ 一括承認エラー: ' + err.message);
+  }
+}
+
+function openInboxItemInEditModal(inboxId) {
+  const item = (inboxItems || []).find(x => String(x.id) === String(inboxId));
+  if (!item) return;
+
+  closeInboxDrawer();
+  openAddModal('form');
+  editingInboxId = String(inboxId);
+
+  const localDups = !item.matchedAuditionId ? findDuplicateAuditions(item.talentName, item.auditionName) : [];
+  const matchedId = item.matchedAuditionId || (localDups[0] ? localDups[0].ID : null);
+  if (matchedId) {
+    editingId = String(matchedId);
+    const modalTitle = document.getElementById('modalTitle');
+    if (modalTitle) modalTitle.textContent = `✏️ 自動検知を確認して上書き更新 (ID #${matchedId})`;
+    const submitText = document.getElementById('submitText');
+    if (submitText) submitText.textContent = '承認して上書き更新';
+  } else {
+    const modalTitle = document.getElementById('modalTitle');
+    if (modalTitle) modalTitle.textContent = '✏️ 自動検知を確認して新規登録';
+    const submitText = document.getElementById('submitText');
+    if (submitText) submitText.textContent = '承認して登録';
+  }
+
+  document.getElementById('f-type').value = item.type || 'オーディション';
+  document.getElementById('f-talent').value = normalizeTalentFullName(item.talentName || '');
+  document.getElementById('f-genre').value = item.genre || '';
+  document.getElementById('f-name').value = item.auditionName || '';
+  document.getElementById('f-deadline').value = normalizeDateForInput(item.deadline);
+  document.getElementById('f-status').value = item.status || '情報収集';
+  const resEl = document.getElementById('f-result');
+  if (resEl) resEl.value = item.result || '未定';
+  document.getElementById('f-action').value = item.nextAction || item.action || '';
+  document.getElementById('f-notes').value = item.notes || item.rawSnippet || '';
+
+  if (item.auditionDate) {
+    const auddateList = document.getElementById('auddateList');
+    const dates = String(item.auditionDate).split(',').map(s => normalizeDateForInput(s.trim())).filter(Boolean);
+    if (auddateList && dates.length > 0) {
+      auddateList.innerHTML = '';
+      dates.forEach(d => addAudDate(d));
+    }
+  }
+  checkFormDuplicates(matchedId);
 }
