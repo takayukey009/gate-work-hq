@@ -192,13 +192,17 @@ function getNextAuditionId_(sheet) {
 // ============================================================
 // 既存オーディション行の検索 & 共通 Upsert（重複行ゼロ保証）
 // ============================================================
-function findMatchingAuditionRow_(sheet, params) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return null;
+function findMatchingAuditionRow_(sheet, params, cachedValues) {
+  if (!sheet && !cachedValues) return null;
+  const values = cachedValues || (function() {
+    const lastRow = sheet.getLastRow();
+    return lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, 17).getValues() : [];
+  })();
+  if (values.length === 0) return null;
 
   const targetRowIdx = params.rowIndex ? Number(params.rowIndex) : -1;
-  if (targetRowIdx > 1 && targetRowIdx <= lastRow) {
-    const rowVals = sheet.getRange(targetRowIdx, 1, 1, 17).getValues()[0];
+  if (targetRowIdx > 1 && targetRowIdx <= values.length + 1) {
+    const rowVals = values[targetRowIdx - 2];
     return { rowIndex: targetRowIdx, id: rowVals[0], rowValues: rowVals, matchReason: 'rowIndex' };
   }
 
@@ -208,8 +212,6 @@ function findMatchingAuditionRow_(sheet, params) {
   const targetNormTitle = normalizeAuditionTitle_(targetAudName);
   const matchTalent = normalizeTalentName(params.matchTalent || '');
   const matchName = String(params.matchName || '').trim();
-
-  const values = sheet.getRange(2, 1, lastRow - 1, 17).getValues();
 
   // Pass 1: ID完全一致
   if (targetId && targetId !== 'undefined') {
@@ -638,8 +640,8 @@ function readSyncQueueRows_(sheet) {
   });
 }
 
-function appendSyncQueueItem_(sheet, item) {
-  const inboxId = item.id || ('INB-' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMddHHmmss') + '-' + Utilities.getUuid().substring(0, 6));
+function buildSyncQueueRow_(item) {
+  const inboxId = item.id || ('INB-' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMddHHmmss') + '-' + Utilities.getUuid().substring(0, 8));
   const row = [
     inboxId,
     item.source || 'gmail',
@@ -666,18 +668,64 @@ function appendSyncQueueItem_(sheet, item) {
     item.appliedAuditionId || '',
     item.processedAt || ''
   ];
-  sheet.appendRow(row);
-  return Object.assign({}, item, {
-    id: inboxId,
-    action: row[14],
-    nextAction: row[14],
-    reviewStatus: row[21]
-  });
+  return {
+    row: row,
+    saved: Object.assign({}, item, {
+      id: inboxId,
+      action: row[14],
+      nextAction: row[14],
+      reviewStatus: row[21]
+    })
+  };
+}
+
+function appendSyncQueueItem_(sheet, item) {
+  const built = buildSyncQueueRow_(item);
+  sheet.appendRow(built.row);
+  return built.saved;
+}
+
+function appendSyncQueueBatch_(sheet, items) {
+  if (!items || items.length === 0) return [];
+  const rows = [];
+  const savedList = [];
+  for (let i = 0; i < items.length; i++) {
+    const built = buildSyncQueueRow_(items[i]);
+    rows.push(built.row);
+    savedList.push(built.saved);
+  }
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, AUTO_SYNC_QUEUE_HEADERS.length).setValues(rows);
+  return savedList;
 }
 
 // ============================================================
 // ハイブリッド解析エンジン（Gemini API + 日本語ルールフォールバック）
 // ============================================================
+
+/**
+ * メール署名（特にGATE所属タレント一覧署名）と引用履歴を除去し、最新本文のみ抽出
+ */
+function stripEmailSignatureAndQuotes_(bodyText) {
+  const raw = String(bodyText || '');
+  if (!raw) return '';
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    // 署名ブロック開始・引用ブロック開始で打ち切り
+    if (/^(?:◆所属[、,・]サポート一覧|GATE株式会社\s*取締役|-----\s*Original Message\s*-----|On\s+.+wrote:|20\d{2}年\d{1,2}月\d{1,2}日.+[:：]?$|20\d{2}\/\d{1,2}\/\d{1,2}.+wrote:|--\s*$|━{6,}|─{6,}|={8,})/.test(trimmed)) {
+      break;
+    }
+    if (trimmed.indexOf('>') === 0 || trimmed.indexOf('＞') === 0) {
+      continue;
+    }
+    kept.push(line);
+  }
+  const result = kept.join('\n').trim();
+  return result || raw.substring(0, 800);
+}
 function isNoiseEmail_(subject, fromAddr, bodyText) {
   const subj = String(subject || '');
   const from = String(fromAddr || '').toLowerCase();
@@ -798,7 +846,7 @@ function parseAuditionTextRuleBased_(text, meta) {
   const subject = String(m.subject || '').trim();
   const fromAddr = String(m.from || '').trim();
   const isSent = Boolean(m.isSent);
-  const rawText = String(text || '').trim();
+  const rawText = stripEmailSignatureAndQuotes_(text);
   const combined = (subject ? subject + '\n' : '') + rawText;
 
   if (subject && isNoiseEmail_(subject, fromAddr, rawText)) {
@@ -806,8 +854,9 @@ function parseAuditionTextRuleBased_(text, meta) {
   }
 
   const isWebInquiry = /新しいお問い合わせ|WEBサイトより依頼がありました/.test(combined);
+  const isNewCastingSubject = subject && !/^(?:Re|Fwd|FW)[:：\s]/i.test(subject) && /(?:【(?:キャスト募集|新規案件|募集|急募)】|俳優募集|キャスト募集|出演者.*募集|ナレーター募集)/.test(subject);
   const isCastingCall = /(?:キャスト募集|俳優募集|新規案件|オーディション|キャスティング|出演者.*募集|ナレーター募集|モデル募集|出演のご相談|打診)/.test(combined);
-  const isResultMail = /(?:選考結果|オーディション結果|書類選考|書類通過|監督選考|スケジュールをお戻し|見送り|不合格|落選|出演決定|ご出演をお願い)/.test(combined);
+  const isResultMail = !isNewCastingSubject && /(?:選考結果|オーディション結果|書類選考|書類通過|監督選考|スケジュールをお戻し|見送り|不合格|落選|出演決定|ご出演をお願い)/.test(combined);
   const isSubmissionSent = isSent && /(?:ご提案させていただ|エントリーいたし|応募いたし|プロフィールをお送り|お見送りさせて)/.test(combined);
 
   const talents = detectTalentsInText_(combined);
@@ -828,9 +877,9 @@ function parseAuditionTextRuleBased_(text, meta) {
   let type = isWebInquiry || /(?:オファー|出演のご相談|継続参加.*ご相談)/.test(combined) ? 'オファー' : 'オーディション';
   let summary = '';
 
-  const isReject = /(?:スケジュールをお戻し|お戻しさせていただ|今回は見送り|見送りとなりました|お見送り|不合格|落選|ご縁がなかった|残念ながら|見送らせて|仮押さえ.*解除|バラシ)/.test(combined);
-  const isPass = /(?:出演決定|合格|正式に決定|ご出演をお願い(?:いたし|申し上げ|でき)|起用が決定)/.test(combined);
-  const isAdvance = /(?:監督選考に残|書類通過|書類選考.*通過|二次選考|2次選考|対面AD|対面オーディション|最終選考|オーディションにお進み|オーディションのご案内)/.test(combined);
+  const isReject = !isNewCastingSubject && /(?:スケジュールをお戻し|お戻しさせていただ|今回は見送り|見送りとなりました|お見送り|不合格|落選|ご縁がなかった|残念ながら|見送らせて|仮押さえ.*解除|バラシ)/.test(combined);
+  const isPass = !isNewCastingSubject && /(?:出演決定|合格|正式に決定|ご出演をお願い(?:いたし|申し上げ|でき)|起用が決定)/.test(combined);
+  const isAdvance = !isNewCastingSubject && /(?:監督選考に残|書類通過|書類選考.*通過|二次選考|2次選考|対面AD|対面オーディション|最終選考|オーディションにお進み|オーディションのご案内)/.test(combined);
 
   if (isReject) {
     result = (isSent || /お見送りさせていただけますと幸い|辞退/.test(combined)) ? '辞退' : '不合格';
@@ -1004,12 +1053,15 @@ function callGeminiAuditionParser_(text, meta) {
 
 function parseAuditionText_(text, meta) {
   const m = meta || {};
-  if (m.subject && isNoiseEmail_(m.subject, m.from, text)) {
+  const cleanedText = stripEmailSignatureAndQuotes_(text);
+  if (m.subject && isNoiseEmail_(m.subject, m.from, cleanedText)) {
     return { relevant: false, parser: 'rules', items: [] };
   }
-  const geminiRes = callGeminiAuditionParser_(text, m);
-  if (geminiRes) return geminiRes;
-  return parseAuditionTextRuleBased_(text, m);
+  if (m.useGemini !== false) {
+    const geminiRes = callGeminiAuditionParser_(cleanedText, m);
+    if (geminiRes) return geminiRes;
+  }
+  return parseAuditionTextRuleBased_(cleanedText, m);
 }
 
 // ============================================================
@@ -1033,8 +1085,12 @@ function syncGmailAuditions(options) {
   lock.waitLock(15000);
 
   try {
+    const startedMs = Date.now();
     const ss = getTargetSpreadsheet_();
     const audSheet = ss.getSheetByName(SHEET_NAME);
+    const cachedAudValues = (audSheet && audSheet.getLastRow() > 1)
+      ? audSheet.getRange(2, 1, audSheet.getLastRow() - 1, 17).getValues()
+      : [];
     const queueSheet = getOrCreateSyncQueueSheet_();
     const existingRows = readSyncQueueRows_(queueSheet);
     const processedExternalIds = {};
@@ -1049,7 +1105,9 @@ function syncGmailAuditions(options) {
     });
 
     const days = Number(opts.days) || 7;
-    const maxThreads = Number(opts.maxThreads) || 25;
+    const maxThreads = Number(opts.maxThreads) || 20;
+    const maxDurationMs = Number(opts.maxDurationMs) || 120000;
+    const cutoffDate = new Date(Date.now() - (days + 1) * 86400000);
     const props = PropertiesService.getScriptProperties();
     const autoApplyMode = String(props.getProperty('AUTO_APPLY_MODE') || 'review').trim();
 
@@ -1062,14 +1120,24 @@ function syncGmailAuditions(options) {
     let emailsScanned = 0;
     let autoApplied = 0;
     let pendingAdded = 0;
-    const newlyQueuedItems = [];
+    const entriesToBatchWrite = [];
+    const matchedSnapshots = [];
 
     if (typeof GmailApp !== 'undefined') {
       const threads = GmailApp.search(query, 0, maxThreads);
       for (let t = 0; t < threads.length; t++) {
-        const messages = threads[t].getMessages();
-        for (let m = 0; m < messages.length; m++) {
-          const msg = messages[m];
+        if (Date.now() - startedMs > maxDurationMs) break;
+        const allMessages = threads[t].getMessages();
+        // 直近期間内のメッセージのみ対象（過去スレッド全履歴の大量展開を防止）
+        const recentMessages = allMessages.filter(function(msg) {
+          const d = msg.getDate();
+          return !d || d >= cutoffDate;
+        });
+        const targetMessages = (recentMessages.length > 0 ? recentMessages : allMessages.slice(-1)).slice(-2);
+
+        for (let m = 0; m < targetMessages.length; m++) {
+          if (Date.now() - startedMs > maxDurationMs) break;
+          const msg = targetMessages[m];
           const msgId = String(msg.getId());
           if (processedExternalIds[msgId] || processedBaseMsgIds[msgId]) continue;
 
@@ -1078,7 +1146,7 @@ function syncGmailAuditions(options) {
           const subject = String(msg.getSubject() || '');
           const fromAddr = String(msg.getFrom() || '');
           const msgDate = msg.getDate();
-          const bodyText = String(msg.getPlainBody() || '').substring(0, 4000);
+          const bodyText = stripEmailSignatureAndQuotes_(String(msg.getPlainBody() || '').substring(0, 4000));
           const isSent = myEmail ? fromAddr.toLowerCase().indexOf(myEmail) !== -1 : false;
 
           const parsed = parseAuditionText_(bodyText, {
@@ -1101,7 +1169,7 @@ function syncGmailAuditions(options) {
             const matched = audSheet ? findMatchingAuditionRow_(audSheet, {
               talentName: item.talentName,
               auditionName: item.auditionName
-            }) : null;
+            }, cachedAudValues) : null;
 
             const queueEntry = {
               source: 'gmail',
@@ -1146,13 +1214,17 @@ function syncGmailAuditions(options) {
               pendingAdded++;
             }
 
-            const saved = appendSyncQueueItem_(queueSheet, queueEntry);
-            if (matched) saved.existingSnapshot = buildAuditionSnapshot_(matched.rowValues);
-            newlyQueuedItems.push(saved);
+            entriesToBatchWrite.push(queueEntry);
+            matchedSnapshots.push(matched ? buildAuditionSnapshot_(matched.rowValues) : null);
           }
         }
       }
     }
+
+    const newlyQueuedItems = appendSyncQueueBatch_(queueSheet, entriesToBatchWrite).map(function(saved, idx) {
+      if (matchedSnapshots[idx]) saved.existingSnapshot = matchedSnapshots[idx];
+      return saved;
+    });
 
     // フォーム回答シートの未処理行も併せて同期
     const formRes = syncFormResponseSheets_(ss, audSheet, queueSheet, processedExternalIds);
@@ -1458,14 +1530,19 @@ function getInboxPayload_(statusFilter) {
     return String(b.detectedAt).localeCompare(String(a.detectedAt));
   });
 
+  // オーディションシートを1回だけ一括読込（N+1 RPC解消）
+  const cachedAudValues = (audSheet && audSheet.getLastRow() > 1)
+    ? audSheet.getRange(2, 1, audSheet.getLastRow() - 1, 17).getValues()
+    : [];
+
   const items = filtered.slice(0, 100).map(function(r) {
     let existingSnapshot = null;
-    if (audSheet && (r.matchedAuditionId || (r.talentName && r.auditionName))) {
+    if (cachedAudValues.length > 0 && (r.matchedAuditionId || (r.talentName && r.auditionName))) {
       const m = findMatchingAuditionRow_(audSheet, {
         id: r.matchedAuditionId,
         talentName: r.talentName,
         auditionName: r.auditionName
-      });
+      }, cachedAudValues);
       if (m) existingSnapshot = buildAuditionSnapshot_(m.rowValues);
     }
     return Object.assign({}, r, { existingSnapshot: existingSnapshot });
@@ -1481,7 +1558,8 @@ function getInboxPayload_(statusFilter) {
 function handleSyncNow_(data) {
   return syncGmailAuditions({
     days: data && data.days ? Number(data.days) : 7,
-    maxThreads: data && data.maxThreads ? Number(data.maxThreads) : 25
+    maxThreads: data && data.maxThreads ? Number(data.maxThreads) : 15,
+    maxDurationMs: data && data.maxDurationMs ? Number(data.maxDurationMs) : 20000
   });
 }
 
