@@ -59,6 +59,17 @@ function doPost(e) {
 
     if (data.sheetType !== 'talent_survey' && !checkToken(null, data)) return forbidden();
 
+    // 自動同期・Inboxレビュー・テキスト解析系POST処理（checkToken保護済）
+    if (postMode === 'sync_now') {
+      return jsonResponse_(handleSyncNow_(data));
+    }
+    if (postMode === 'inbox_action') {
+      return jsonResponse_(handleInboxAction_(data));
+    }
+    if (postMode === 'parse_text') {
+      return jsonResponse_(handleParseText_(data));
+    }
+
     // 個人キーが送られてきた場合は本人性を検証し、名前はサーバ側で確定する（なりすまし・上書き事故防止）
     if (data.sheetType === 'talent_survey' && data.surveyKey) {
       const talent = findTalentByKey(data.surveyKey);
@@ -94,7 +105,7 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd');
 
     // タレントサーベイの指定行削除
@@ -313,126 +324,14 @@ function doPost(e) {
     }
 
     // ============================================================
-    // 重複防止＆Upsert（更新・新規判定）ロジック
+    // 重複防止＆Upsert（更新・新規判定）＋不合格時カレンダー自動削除
     // ============================================================
-    const targetId = String(data.id || '').trim();
-    const targetTalent = String(data.talentName || '').trim();
-    const targetAudName = String(data.auditionName || '').trim();
-    const lastRow = sheet.getLastRow();
-    
-    let foundRow = -1;
-    let isUpdate = (data.action === 'update' || data.mode === 'update' || (targetId && targetId !== 'undefined') || data.rowIndex);
-
-    // 1. rowIndex が明示されている場合
-    if (data.rowIndex && Number(data.rowIndex) > 1) {
-      foundRow = Number(data.rowIndex);
-    } 
-    // 2. ID または タレント名×案件名 で既存行を探索
-    else if (lastRow > 1) {
-      const values = sheet.getRange(2, 1, lastRow - 1, 4).getValues();
-      for (let i = 0; i < values.length; i++) {
-        const cellId = String(values[i][0]).trim();
-        const cellTalent = String(values[i][1]).trim();
-        const cellAudName = String(values[i][3]).trim();
-        
-        // IDによる完全一致
-        if (targetId && (cellId === targetId || String(Number(cellId)) === String(Number(targetId)))) {
-          foundRow = i + 2;
-          isUpdate = true;
-          break;
-        }
-        
-        // 明示的なマッチ条件
-        if (data.matchTalent && data.matchName && cellTalent === data.matchTalent && cellAudName.includes(data.matchName)) {
-          foundRow = i + 2;
-          isUpdate = true;
-          break;
-        }
-
-        // 【最重要】ID未指定の新規登録時でも、同名タレント×同名案件が既に存在する場合は自動Upsert（上書き更新）
-        if (targetTalent && targetAudName && cellTalent === targetTalent && (cellAudName === targetAudName || (cellAudName.length > 5 && (cellAudName.includes(targetAudName) || targetAudName.includes(cellAudName))))) {
-          foundRow = i + 2;
-          isUpdate = true;
-          break;
-        }
-      }
-    }
-
-    // 既存レコードの更新処理 (Update / Upsert)
-    if (isUpdate && foundRow > 1) {
-      const existingData = sheet.getRange(foundRow, 1, 1, 17).getValues()[0];
-      const actualId = existingData[0] || targetId;
-      let origRegDate = today;
-      if (existingData[12]) {
-        try {
-          origRegDate = Utilities.formatDate(new Date(existingData[12]), 'Asia/Tokyo', 'yyyy/MM/dd');
-        } catch(e) {
-          origRegDate = String(existingData[12]);
-        }
-      }
-      const finalFileUrl = fileUrl || existingData[14] || '';
-      
-      const rowData = [
-        actualId, // 元のIDを保持
-        data.talentName !== undefined ? data.talentName : existingData[1],
-        data.type !== undefined ? data.type : existingData[2],
-        data.auditionName !== undefined ? data.auditionName : existingData[3],
-        data.genre !== undefined ? data.genre : existingData[4],
-        data.deadline !== undefined ? data.deadline : existingData[5],
-        data.auditionDate !== undefined ? data.auditionDate : existingData[6],
-        data.status !== undefined ? data.status : existingData[7],
-        data.owner !== undefined ? data.owner : existingData[8],
-        data.action !== undefined ? data.action : existingData[9],
-        data.result !== undefined ? data.result : existingData[10],
-        data.notes !== undefined ? data.notes : existingData[11],
-        origRegDate,
-        today,
-        finalFileUrl,
-        data.resultDate !== undefined ? data.resultDate : existingData[15],
-        data.releaseDate !== undefined ? data.releaseDate : existingData[16]
-      ];
-      sheet.getRange(foundRow, 1, 1, rowData.length).setValues([rowData]);
-      
-      return ContentService
-        .createTextOutput(JSON.stringify({ success: true, id: actualId, updated: true, row: foundRow, fileUrl: finalFileUrl }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-    
-    // 更新指定なのに見つからなかった場合（タレント名・案件名もなし）
-    if ((data.action === 'update' || data.mode === 'update') && foundRow === -1) {
-      throw new Error('更新対象のレコードが見つかりません: ID ' + targetId);
-    }
-    
-    // 不正な空データの新規追加を防止
-    if (!targetTalent && !targetAudName) {
-      throw new Error('タレント名またはオーディション名が空のため登録できません');
-    }
-
-    // 新規追加 (Create)
-    const nextId = lastRow > 1 ? Number(sheet.getRange(lastRow, 1).getValue()) + 1 : 1;
-    
-    sheet.appendRow([
-      nextId,                     // A: ID
-      data.talentName || '',      // B: タレント名
-      data.type || 'オーディション',// C: 案件種別
-      data.auditionName || '',    // D: オーディション名
-      data.genre || '',           // E: ジャンル
-      data.deadline || '',        // F: 締切日
-      data.auditionDate || '',    // G: オーディション日
-      data.status || '情報収集',   // H: ステータス
-      data.owner || 'マネージャー', // I: 対応者
-      data.action || '',          // J: アクション
-      data.result || '未定',        // K: 結果
-      data.notes || '',           // L: 備考
-      today,                      // M: 登録日
-      today,                      // N: 更新日
-      fileUrl,                    // O: 資料リンク
-      data.resultDate || '',      // P: 結果発表
-      data.releaseDate || ''      // Q: 公開日
-    ]);
-    
+    const upsertResult = upsertAuditionRecord_(
+      Object.assign({}, data, { fileUrl: fileUrl }),
+      { syncCalendar: Boolean(data.syncCalendar) }
+    );
     return ContentService
-      .createTextOutput(JSON.stringify({ success: true, id: nextId, created: true, fileUrl: fileUrl }))
+      .createTextOutput(JSON.stringify(upsertResult))
       .setMimeType(ContentService.MimeType.JSON);
       
   } catch (error) {
@@ -449,31 +348,37 @@ const SALES_SPREADSHEET_ID = '107oRwGTZM7-_OKOwjgw_efgXYDQJTarm6Da1SsJjVOg';
 const SALES_SHEET_NAME = '2025年7月~2026年6月';
 const MANAGED_TALENTS = ['谷口彩菜','寺崎ひな','小久保宏紀','島田和奏','中塚智','太田陽菜','相馬寿樹','実倉萌笑'];
 
-// タレント別カレンダーIDをマスタから動的生成
+// タレント別カレンダーIDをマスタから動的生成（タレントマスタ優先・絵文字誤読防止）
 function getTalentCalendars() {
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
-  let sheet = ss.getSheetByName('talents') || ss.getSheetByName('タレントマスタ');
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName('タレントマスタ') || ss.getSheetByName('talents');
   if (!sheet) {
     getTalentMasterInternal();
-    sheet = ss.getSheetByName('talents') || ss.getSheetByName('タレントマスタ');
+    sheet = ss.getSheetByName('タレントマスタ') || ss.getSheetByName('talents');
   }
   
   const values = sheet ? sheet.getDataRange().getValues() : [];
   const cals = {
     '谷口彩菜': 'ayana.taniguchi@gate-agency.com',
-    '寺崎ひな': 'hina.terasaki@gate-agency.com',
-      '島田和奏': 'wakana.shimada@gate-agency.com',
-    '中塚智': 'satoshi.nakatsuka@gate-agency.com',
+    '寺崎ひな': 'c_0d35c3b1de728660fc33769fee176a08c64db13b1f35226c317f25cd86023e31@group.calendar.google.com',
+    '島田和奏': 'c_5d7a38dfaf1d8bb7a8acabb1c215eef51ce2d60cc832ad87b5c088c21d6bba6d@group.calendar.google.com',
+    '中塚智': 'c_6a625bab33bd7888f8595f1188fe23c30cfaaaba9fb4fd10beab6f928b8fb29a@group.calendar.google.com',
     '太田陽菜': 'hina.ota@gate-agency.com',
     '相馬寿樹': 'toshiki.soma@gate-agency.com',
-    '実倉萌笑': 'moe.mikura@gate-agency.com'
+    '実倉萌笑': 'c_b35da37fb70d9b3b6068402f3a59033224ef0382bcfd7ebc60cc820d4f47eeb6@group.calendar.google.com'
   };
   for (let i = 1; i < values.length; i++) {
     const row = values[i];
-    const name = String(row[0] || '').trim();
+    const name = normalizeTalentName(String(row[0] || '').trim());
     const calId = String(row[3] || '').trim();
     const status = String(row[4] || '在籍').trim();
-    if (name && calId && status === '在籍') {
+    if (!name) continue;
+    if (status !== '在籍') {
+      delete cals[name];
+      continue;
+    }
+    // 絵文字ではなく有効なGoogleカレンダーID（@を含む）のみ採用
+    if (calId && calId.indexOf('@') !== -1) {
       cals[name] = calId;
     }
   }
@@ -559,6 +464,14 @@ function doGet(e) {
   if (action === 'talents') {
     return getTalentMaster();
   }
+
+  if (action === 'sync_status') {
+    return jsonResponse_(getSyncStatusPayload_());
+  }
+
+  if (action === 'inbox') {
+    return jsonResponse_(getInboxPayload_(e && e.parameter && e.parameter.status));
+  }
   
   return ContentService
     .createTextOutput(JSON.stringify({ status: 'ok', message: 'GATE Audition API is running' }))
@@ -570,7 +483,7 @@ function doGet(e) {
 // ============================================================
 function fixValidation() {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheetByName(SHEET_NAME);
     
     // ヘッダー行を正しい名称に復元（A列〜Q列）
@@ -847,7 +760,7 @@ function testDoPost() {
 // GASエディタ上でこの関数を選択して「実行」ボタンを押すだけ！
 // ============================================================
 function updateStatusValidation() {
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const sheet = ss.getSheetByName(SHEET_NAME);
   const lastRow = sheet.getLastRow();
   
@@ -893,7 +806,7 @@ function updateStatusValidation() {
 // ============================================================
 function collectNews() {
   const talents = ['谷口彩菜', '寺崎ひな', '小久保宏紀', '島田和奏', '中塚智', '太田陽菜', '実倉萌笑'];
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   
   // 「ニュース」シートがなければ作成
   let sheet = ss.getSheetByName('ニュース');
@@ -1009,7 +922,7 @@ function cleanOldNews(sheet, talentName, maxCount) {
 // ニュースデータをJSONで返す関数
 function getNewsData() {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheetByName('ニュース');
     if (!sheet) {
       return ContentService
@@ -1068,7 +981,7 @@ function processBusinessCards() {
   const processedFolder = DriveApp.getFolderById(PROCESSED_FOLDER_ID);
   const files = folder.getFiles();
   
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const sheet = ss.getSheetByName('営業アタック');
   if (!sheet) {
     Logger.log('「営業アタック」シートが見つかりません。');
@@ -1203,7 +1116,7 @@ function callGeminiVision(base64Image, mimeType) {
 // ============================================================
 function getSurveyData() {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheetByName('talent_survey');
     if (!sheet) {
       return ContentService
@@ -1264,24 +1177,36 @@ function getSurveyData() {
 // ============================================================
 
 /**
- * カレンダーにイベントを作成
+ * カレンダーにイベントを作成（事前検索による重複防止）
  */
 function createCalendarEvent(calendarId, summary, startTime, endTime, description) {
   try {
     const cal = CalendarApp.getCalendarById(calendarId);
     if (!cal) return { success: false, error: 'カレンダーが見つかりません: ' + calendarId };
     
-    const event = cal.createEvent(summary, new Date(startTime), new Date(endTime), {
-      description: description
+    const startDt = new Date(startTime);
+    const endDt = new Date(endTime);
+    const normSummary = normalizeCalendarCompareTitle_(summary);
+    const existing = cal.getEvents(startDt, endDt);
+    for (let i = 0; i < existing.length; i++) {
+      const evNorm = normalizeCalendarCompareTitle_(existing[i].getTitle());
+      if (normSummary && evNorm && (evNorm === normSummary || evNorm.indexOf(normSummary) !== -1 || normSummary.indexOf(evNorm) !== -1)) {
+        if (description) existing[i].setDescription(description);
+        return { success: true, eventId: existing[i].getId(), deduplicated: true };
+      }
+    }
+
+    const event = cal.createEvent(summary, startDt, endDt, {
+      description: description || ''
     });
-    return { success: true, eventId: event.getId() };
+    return { success: true, eventId: event.getId(), created: true };
   } catch (e) {
     return { success: false, error: e.message };
   }
 }
 
 /**
- * カレンダーに終日イベントを作成
+ * カレンダーに終日イベントを作成（事前検索による重複防止）
  */
 function createAllDayEvent(calendarId, summary, date) {
   try {
@@ -1296,29 +1221,43 @@ function createAllDayEvent(calendarId, summary, date) {
       d = new Date(date);
       d.setHours(9, 0, 0, 0);
     }
+
+    const normSummary = normalizeCalendarCompareTitle_(summary);
+    const existing = cal.getEventsForDay(d);
+    for (let i = 0; i < existing.length; i++) {
+      const evNorm = normalizeCalendarCompareTitle_(existing[i].getTitle());
+      if (normSummary && evNorm && (evNorm === normSummary || evNorm.indexOf(normSummary) !== -1 || normSummary.indexOf(evNorm) !== -1)) {
+        return { success: true, eventId: existing[i].getId(), deduplicated: true };
+      }
+    }
     
     const event = cal.createAllDayEvent(summary, d);
-    return { success: true, eventId: event.getId() };
+    return { success: true, eventId: event.getId(), created: true };
   } catch (e) {
     return { success: false, error: e.message };
   }
 }
 
 /**
- * カレンダーの特定のタイトルを含むイベントを一括削除
+ * カレンダーの特定のタイトルを含むイベントを一括削除（動的期間検索）
  */
-function deleteCalendarEvents(calendarId, titlePart) {
+function deleteCalendarEvents(calendarId, titlePart, startDate, endDate) {
   try {
+    if (!titlePart || String(titlePart).trim().length < 2) {
+      return { success: false, error: '削除対象キーワード(titlePart)は2文字以上で指定してください' };
+    }
     const cal = CalendarApp.getCalendarById(calendarId);
     if (!cal) return { success: false, error: 'カレンダーが見つかりません: ' + calendarId };
     
-    // 2026/07/01 ～ 2026/12/31 の範囲のイベントを取得して削除（ひかりと大地は7月〜10月撮影）
-    const start = new Date("2026-07-01T00:00:00");
-    const end = new Date("2026-12-31T23:59:59");
+    const now = new Date();
+    const start = startDate ? new Date(startDate) : new Date(now.getTime() - 30 * 86400000);
+    const end = endDate ? new Date(endDate) : new Date(now.getTime() + 365 * 86400000);
     const events = cal.getEvents(start, end);
+    const normPart = normalizeCalendarCompareTitle_(titlePart);
     let deletedCount = 0;
     events.forEach(ev => {
-      if (ev.getTitle().indexOf(titlePart) !== -1) {
+      const evTitle = String(ev.getTitle() || '');
+      if (evTitle.indexOf(titlePart) !== -1 || (normPart.length >= 3 && normalizeCalendarCompareTitle_(evTitle).indexOf(normPart) !== -1)) {
         ev.deleteEvent();
         deletedCount++;
       }
@@ -1354,7 +1293,7 @@ function getCalendarFreeBusy(calendarId, start, end) {
 // タレントマスタ取得・自動生成
 // ============================================================
 function getTalentMasterInternal() {
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   let sheet = ss.getSheetByName('talents');
   if (!sheet) {
     sheet = ss.insertSheet('talents');
@@ -1426,7 +1365,7 @@ function normalizeTalentName(name) {
 
 /** マスタの6列目「フォームキー」が空の行にランダムキーを発行する。手動で1回実行 or タレント追加時に再実行 */
 function generateSurveyKeys() {
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const sheet = ss.getSheetByName('talents');
   if (!sheet) return;
   // ヘッダーに「フォームキー」が無ければ追加
@@ -1461,7 +1400,7 @@ function generateSurveyKeys() {
 /** キーからタレント行を引く。見つからなければ null */
 function findTalentByKey(key) {
   if (!key) return null;
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const sheet = ss.getSheetByName('talents');
   if (!sheet) return null;
   const values = sheet ? sheet.getDataRange().getValues() : [];
@@ -1496,7 +1435,7 @@ function findTalentByKey(key) {
 /** タレント名から送信済みサーベイのRAWデータ(JSON文字列)を返す。無ければ空オブジェクト文字列 */
 function getSurveyRawByName(name) {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheetByName('talent_survey');
     if (!sheet || sheet.getLastRow() < 2) return '{}';
     const values = sheet ? sheet.getDataRange().getValues() : [];
@@ -1548,7 +1487,7 @@ function getMondayDateString(dateObj) {
  */
 function handleMissionGet(e) {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     
     // シートが存在しない場合は初期化
     if (!ss.getSheetByName('社員マスタ') || !ss.getSheetByName('ミッション') || !ss.getSheetByName('週次実績')) {
@@ -1680,7 +1619,7 @@ function handleMissionProgress(data) {
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     let actSheet = ss.getSheetByName('週次実績');
     if (!actSheet) {
       actSheet = ss.insertSheet('週次実績');
@@ -1745,7 +1684,7 @@ function handleMissionTarget(data) {
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const msnSheet = ss.getSheetByName('ミッション');
     if (!msnSheet) {
       return ContentService
@@ -1803,7 +1742,7 @@ function handleMissionTarget(data) {
  */
 function initMissionSheets() {
   try {
-    const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     
     // 1. 社員マスタ
     let empSheet = ss.getSheetByName('社員マスタ');
@@ -1952,7 +1891,7 @@ function extractActionDeadlineDatesGas_(actionText, refDate, todayStart) {
 }
 
 function autoExpireOverdueAuditions() {
-  const ss = (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID));
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const sheet = ss.getSheetByName(SHEET_NAME);
   if (!sheet || sheet.getLastRow() < 2) return { success: true, updated: 0 };
   const now = new Date();
@@ -2015,6 +1954,13 @@ function autoExpireOverdueAuditions() {
       sheet.getRange(rIdx, 8).setValue('完了');
       sheet.getRange(rIdx, 11).setValue('不合格');
       sheet.getRange(rIdx, 14).setValue(todayStr);
+      try {
+        if (typeof cleanupRejectedCalendarEvents_ === 'function') {
+          cleanupRejectedCalendarEvents_(row[1], row[3]);
+        }
+      } catch (calErr) {
+        Logger.log('autoExpireOverdueAuditions calendar cleanup error: ' + calErr.message);
+      }
       updated++;
     }
   }

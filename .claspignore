@@ -1,0 +1,14 @@
+**/*
+!appsscript.json
+!Code.js
+!Config.js
+!gas_webapp_api.js
+!gas_auto_sync.js
+!gas_obsidian_export.js
+!gas_audition_weekly.js
+!talent_survey.html
+!newsletter.html
+!subscribe_form.html
+!unsubscribe.html
+!welcome.html
+!setup_validation.gs
