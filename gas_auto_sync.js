@@ -91,7 +91,11 @@ const AUTO_SYNC_QUEUE_HEADERS = [
   'fromAddr',
   'reviewStatus',
   'appliedAuditionId',
-  'processedAt'
+  'processedAt',
+  'targetSheet',
+  'companyName',
+  'beforeSnapshot',
+  'calendarDeletedMeta'
 ];
 
 // ============================================================
@@ -697,6 +701,13 @@ function getOrCreateSyncQueueSheet_() {
     sheet.appendRow(AUTO_SYNC_QUEUE_HEADERS);
     sheet.getRange(1, 1, 1, AUTO_SYNC_QUEUE_HEADERS.length).setFontWeight('bold');
     sheet.setFrozenRows(1);
+  } else if (sheet.getLastColumn() < AUTO_SYNC_QUEUE_HEADERS.length) {
+    // 既存24列シートに新規4列(Y:AB)を非破壊で自動追加
+    const existingCols = sheet.getLastColumn();
+    const missingHeaders = AUTO_SYNC_QUEUE_HEADERS.slice(existingCols);
+    if (missingHeaders.length > 0) {
+      sheet.getRange(1, existingCols + 1, 1, missingHeaders.length).setValues([missingHeaders]).setFontWeight('bold');
+    }
   }
   return sheet;
 }
@@ -726,8 +737,15 @@ function formatQueueDateCell_(val) {
 function readSyncQueueRows_(sheet) {
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return [];
-  const vals = sheet.getRange(2, 1, lastRow - 1, AUTO_SYNC_QUEUE_HEADERS.length).getValues();
+  const colCount = Math.min(Math.max(sheet.getLastColumn(), 24), AUTO_SYNC_QUEUE_HEADERS.length);
+  const vals = sheet.getRange(2, 1, lastRow - 1, colCount).getValues();
   return vals.map(function(r, idx) {
+    const reviewSt = String(r[21] || 'pending');
+    const appliedId = r[22] !== '' && r[22] !== null ? String(r[22]) : null;
+    let beforeSnap = null;
+    if (r[26]) {
+      try { beforeSnap = JSON.parse(String(r[26])); } catch (e) { beforeSnap = String(r[26]); }
+    }
     return {
       rowIndex: idx + 2,
       id: String(r[0] || ''),
@@ -752,15 +770,27 @@ function readSyncQueueRows_(sheet) {
       rawSnippet: String(r[18] || ''),
       emailSubject: String(r[19] || ''),
       fromAddr: String(r[20] || ''),
-      reviewStatus: String(r[21] || 'pending'),
-      appliedAuditionId: r[22] !== '' && r[22] !== null ? String(r[22]) : null,
-      processedAt: r[23] instanceof Date ? r[23].toISOString() : String(r[23] || '')
+      reviewStatus: reviewSt,
+      appliedAuditionId: appliedId,
+      appliedRowId: appliedId,
+      processedAt: r[23] instanceof Date ? r[23].toISOString() : String(r[23] || ''),
+      targetSheet: String(r[24] || 'audition'),
+      companyName: String(r[25] || ''),
+      beforeSnapshot: beforeSnap,
+      calendarDeletedMeta: r[27] ? String(r[27]) : '',
+      revertible: reviewSt === 'applied' && Boolean(appliedId || r[5])
     };
   });
 }
 
 function buildSyncQueueRow_(item) {
   const inboxId = item.id || ('INB-' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMddHHmmss') + '-' + Utilities.getUuid().substring(0, 8));
+  const beforeStr = item.beforeSnapshot
+    ? (typeof item.beforeSnapshot === 'string' ? item.beforeSnapshot : JSON.stringify(item.beforeSnapshot))
+    : '';
+  const calMetaStr = item.calendarDeletedMeta
+    ? (typeof item.calendarDeletedMeta === 'string' ? item.calendarDeletedMeta : JSON.stringify(item.calendarDeletedMeta))
+    : '';
   const row = [
     inboxId,
     item.source || 'gmail',
@@ -785,7 +815,11 @@ function buildSyncQueueRow_(item) {
     item.fromAddr || '',
     item.reviewStatus || 'pending',
     item.appliedAuditionId || '',
-    item.processedAt || ''
+    item.processedAt || '',
+    item.targetSheet || 'audition',
+    item.companyName || '',
+    beforeStr,
+    calMetaStr
   ];
   return {
     row: row,
@@ -793,7 +827,11 @@ function buildSyncQueueRow_(item) {
       id: inboxId,
       action: row[14],
       nextAction: row[14],
-      reviewStatus: row[21]
+      reviewStatus: row[21],
+      targetSheet: row[24],
+      companyName: row[25],
+      appliedRowId: row[22] || null,
+      revertible: row[21] === 'applied' && Boolean(row[22] || row[5])
     })
   };
 }
@@ -1196,7 +1234,8 @@ function getAutoSyncTriggerActive_() {
   try {
     const triggers = ScriptApp.getProjectTriggers();
     for (let i = 0; i < triggers.length; i++) {
-      if (triggers[i].getHandlerFunction() === 'syncGmailAuditions') return true;
+      const fn = triggers[i].getHandlerFunction();
+      if (fn === 'syncGmailAuditions' || fn === 'syncZeroTouchScheduled') return true;
     }
   } catch (err) {
     // 権限未付与時などはfalse
@@ -1205,6 +1244,12 @@ function getAutoSyncTriggerActive_() {
 }
 
 function syncGmailAuditions(options) {
+  // 既存の15分トリガー（syncGmailAuditions登録済）から直接呼ばれた場合は、
+  // 再設定不要で自動的に全5ソースのゼロタッチ同期（syncZeroTouchAll_）へ委譲する
+  const isTimeTriggerOrBareCall = (!options || Boolean(options.triggerUid) || (options.year !== undefined && options.day !== undefined));
+  if (isTimeTriggerOrBareCall && typeof syncZeroTouchAll_ === 'function') {
+    return syncZeroTouchAll_({ days: 7, maxThreads: 20, maxDurationMs: 180000 });
+  }
   const opts = options || {};
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -1234,7 +1279,7 @@ function syncGmailAuditions(options) {
     const maxDurationMs = Number(opts.maxDurationMs) || 120000;
     const cutoffDate = new Date(Date.now() - (days + 1) * 86400000);
     const props = PropertiesService.getScriptProperties();
-    const autoApplyMode = String(props.getProperty('AUTO_APPLY_MODE') || 'review').trim();
+    const autoApplyMode = String(props.getProperty('AUTO_APPLY_MODE') || 'smart').trim();
 
     let myEmail = '';
     try { myEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase(); } catch (e) {}
@@ -1369,8 +1414,19 @@ function syncGmailAuditions(options) {
               reviewStatus: 'pending'
             };
 
-            const shouldAutoApply = (autoApplyMode === 'high_confidence' && matched && item.confidence >= 0.88 && item.changeType === 'result');
+            const shouldAutoApply = Boolean(matched) && (
+              (autoApplyMode === 'smart' && (
+                (item.changeType === 'result' && item.confidence >= 0.88) ||
+                (item.changeType === 'update' && item.confidence >= 0.84)
+              )) ||
+              (autoApplyMode === 'high_confidence' && item.confidence >= 0.88 && item.changeType === 'result')
+            );
             if (shouldAutoApply) {
+              const beforeSnap = buildAuditionSnapshot_(matched.rowValues);
+              const noteTag = '[自動:Gmail] ' + (item.summary || subject);
+              const mergedNotes = typeof appendUniqueNote_ === 'function'
+                ? appendUniqueNote_(matched.rowValues[11], noteTag)
+                : (String(matched.rowValues[11] || '') ? String(matched.rowValues[11]) + '\n' + noteTag : noteTag);
               const upRes = upsertAuditionRecord_({
                 id: matched.id,
                 talentName: item.talentName,
@@ -1378,13 +1434,21 @@ function syncGmailAuditions(options) {
                 status: item.status,
                 result: item.result,
                 nextAction: item.nextAction,
-                notes: item.notes
+                notes: mergedNotes
               }, { skipLock: true, syncCalendar: true });
+              queueEntry.source = isSent ? 'gmail_sent' : 'gmail';
+              queueEntry.targetSheet = 'audition';
               queueEntry.reviewStatus = 'applied';
               queueEntry.appliedAuditionId = String(upRes.id);
               queueEntry.processedAt = new Date().toISOString();
+              queueEntry.beforeSnapshot = JSON.stringify(beforeSnap);
+              if (upRes.calendarResult && upRes.calendarCleaned > 0) {
+                queueEntry.calendarDeletedMeta = JSON.stringify(upRes.calendarResult);
+              }
               autoApplied++;
             } else {
+              queueEntry.source = isSent ? 'gmail_sent' : 'gmail';
+              queueEntry.targetSheet = 'audition';
               pendingAdded++;
             }
 
@@ -1651,6 +1715,7 @@ function syncFormResponseSheets_(ss, audSheet, queueSheet, processedExternalIds)
 function getSyncStatusPayload_() {
   const props = PropertiesService.getScriptProperties();
   const lastSyncedAt = props.getProperty('LAST_SYNC_AT') || null;
+  const autoApplyMode = String(props.getProperty('AUTO_APPLY_MODE') || 'smart').trim();
   let lastSummary = { emailsScanned: 0, formsScanned: 0, created: 0, updated: 0, pending: 0 };
   try {
     const raw = props.getProperty('LAST_SYNC_SUMMARY');
@@ -1663,45 +1728,102 @@ function getSyncStatusPayload_() {
   let pendingCount = 0;
   let appliedCount = 0;
   let dismissedCount = 0;
+  let expiredCount = 0;
+
+  const srcStats = {
+    gmail: { active: true, lastAt: lastSyncedAt, count: 0 },
+    calendar: { active: true, lastAt: lastSyncedAt, count: 0 },
+    sales: { active: true, lastAt: lastSyncedAt, count: 0 },
+    agentHub: { active: Boolean(props.getProperty('GITHUB_TOKEN')), configured: Boolean(props.getProperty('GITHUB_TOKEN')), lastAt: props.getProperty('LAST_AGENT_HUB_AT') || null, count: 0 },
+    autoExpire: { active: true, lastAt: props.getProperty('LAST_EXPIRE_AT') || null, closedCount: 0 }
+  };
+
+  const recentAppliedAll = [];
   rows.forEach(function(r) {
     if (r.reviewStatus === 'pending') pendingCount++;
-    else if (r.reviewStatus === 'applied') appliedCount++;
-    else if (r.reviewStatus === 'dismissed') dismissedCount++;
+    else if (r.reviewStatus === 'applied') {
+      appliedCount++;
+      recentAppliedAll.push(r);
+      if (r.source === 'auto_expire') {
+        expiredCount++;
+        srcStats.autoExpire.closedCount++;
+      } else if (r.targetSheet === 'sales_attack') {
+        srcStats.sales.count++;
+        if (r.source === 'calendar') srcStats.calendar.count++;
+        else if (r.source === 'gmail' || r.source === 'gmail_sent' || r.source === 'gmail_draft') srcStats.gmail.count++;
+      } else if (r.source === 'calendar') {
+        srcStats.calendar.count++;
+      } else if (r.source === 'agent_hub') {
+        srcStats.agentHub.count++;
+      } else if (r.source === 'gmail' || r.source === 'gmail_sent' || r.source === 'gmail_draft') {
+        srcStats.gmail.count++;
+      }
+    } else if (r.reviewStatus === 'dismissed') {
+      dismissedCount++;
+    }
+  });
+
+  recentAppliedAll.sort(function(a, b) {
+    return String(b.processedAt || b.detectedAt).localeCompare(String(a.processedAt || a.detectedAt));
   });
 
   return {
     success: true,
     lastSyncedAt: lastSyncedAt,
     autoSyncEnabled: getAutoSyncTriggerActive_(),
+    autoApplyMode: autoApplyMode,
     pendingCount: pendingCount,
     appliedCount: appliedCount,
     dismissedCount: dismissedCount,
-    lastSummary: lastSummary
+    expiredCount: expiredCount,
+    lastSummary: lastSummary,
+    sources: srcStats,
+    recentApplied: recentAppliedAll.slice(0, 8)
   };
 }
 
-function getInboxPayload_(statusFilter) {
+function getInboxPayload_(statusFilter, sourceFilter, targetFilter) {
   const filter = String(statusFilter || 'pending').trim().toLowerCase();
+  const srcFilter = String(sourceFilter || 'all').trim().toLowerCase();
+  const tgtFilter = String(targetFilter || 'all').trim().toLowerCase();
   const ss = getTargetSpreadsheet_();
   const queueSheet = getOrCreateSyncQueueSheet_();
   const audSheet = ss.getSheetByName(SHEET_NAME);
   const rows = readSyncQueueRows_(queueSheet);
 
-  const counts = { pending: 0, applied: 0, dismissed: 0 };
+  const counts = { pending: 0, applied: 0, dismissed: 0, expired: 0, reverted: 0 };
   rows.forEach(function(r) {
     if (r.reviewStatus === 'pending') counts.pending++;
-    else if (r.reviewStatus === 'applied') counts.applied++;
-    else if (r.reviewStatus === 'dismissed') counts.dismissed++;
+    else if (r.reviewStatus === 'applied') {
+      counts.applied++;
+      if (r.source === 'auto_expire') counts.expired++;
+    } else if (r.reviewStatus === 'dismissed') counts.dismissed++;
+    else if (r.reviewStatus === 'reverted') counts.reverted++;
   });
 
   const filtered = rows.filter(function(r) {
-    if (filter === 'all') return true;
-    return r.reviewStatus === filter;
+    if (filter === 'expired') {
+      if (!(r.source === 'auto_expire' && r.reviewStatus === 'applied')) return false;
+    } else if (filter !== 'all') {
+      if (r.reviewStatus !== filter) return false;
+    }
+    if (srcFilter && srcFilter !== 'all') {
+      if (srcFilter === 'gmail') {
+        if (['gmail', 'gmail_sent', 'gmail_draft'].indexOf(r.source) === -1) return false;
+      } else if (srcFilter === 'sales') {
+        if (r.targetSheet !== 'sales_attack') return false;
+      } else if (r.source !== srcFilter) {
+        return false;
+      }
+    }
+    if (tgtFilter && tgtFilter !== 'all') {
+      if (r.targetSheet !== tgtFilter) return false;
+    }
+    return true;
   });
 
-  // 新しい順で返却し、pending項目には最新の既存スナップショットを付与
   filtered.sort(function(a, b) {
-    return String(b.detectedAt).localeCompare(String(a.detectedAt));
+    return String(b.processedAt || b.detectedAt).localeCompare(String(a.processedAt || a.detectedAt));
   });
 
   // オーディションシートを1回だけ一括読込（N+1 RPC解消）
@@ -1711,7 +1833,7 @@ function getInboxPayload_(statusFilter) {
 
   const items = filtered.slice(0, 100).map(function(r) {
     let existingSnapshot = null;
-    if (cachedAudValues.length > 0 && (r.matchedAuditionId || (r.talentName && r.auditionName))) {
+    if (r.targetSheet !== 'sales_attack' && cachedAudValues.length > 0 && (r.matchedAuditionId || (r.talentName && r.auditionName))) {
       const m = findMatchingAuditionRow_(audSheet, {
         id: r.matchedAuditionId,
         talentName: r.talentName,
@@ -1731,6 +1853,14 @@ function getInboxPayload_(statusFilter) {
 
 function handleSyncNow_(data) {
   const days = Math.min(Math.max(Number(data && data.days) || 7, 1), 60);
+  if (typeof syncZeroTouchAll_ === 'function') {
+    return syncZeroTouchAll_({
+      days: days,
+      sources: data && data.sources ? data.sources : null,
+      maxThreads: data && data.maxThreads ? Number(data.maxThreads) : (days > 7 ? 30 : 15),
+      maxDurationMs: data && data.maxDurationMs ? Number(data.maxDurationMs) : (days > 7 ? 24000 : 20000)
+    });
+  }
   return syncGmailAuditions({
     days: days,
     maxThreads: data && data.maxThreads ? Number(data.maxThreads) : (days > 7 ? 35 : 15),
@@ -1740,8 +1870,8 @@ function handleSyncNow_(data) {
 
 function handleInboxAction_(data) {
   const decision = String(data.decision || '').trim().toLowerCase();
-  if (decision !== 'approve' && decision !== 'dismiss') {
-    return { success: false, error: 'decision must be approve or dismiss' };
+  if (decision !== 'approve' && decision !== 'dismiss' && decision !== 'revert') {
+    return { success: false, error: 'decision must be approve, dismiss, or revert' };
   }
 
   const targetIds = Array.isArray(data.inboxIds) && data.inboxIds.length > 0
@@ -1780,6 +1910,16 @@ function handleInboxAction_(data) {
         continue;
       }
 
+      if (decision === 'revert') {
+        if (item.reviewStatus === 'reverted') {
+          results.push({ success: true, inboxId: id, decision: 'revert', alreadyReverted: true });
+          continue;
+        }
+        const revRes = revertInboxQueueItem_(queueSheet, item);
+        results.push(revRes);
+        continue;
+      }
+
       // 既に承認反映済みの項目を再承認して手動編集を上書きする事故を防止（force指定時のみ再適用）
       if (item.reviewStatus === 'applied' && !data.force) {
         results.push({
@@ -1795,7 +1935,48 @@ function handleInboxAction_(data) {
         continue;
       }
 
-      // approve: overrides をマージして Upsert + カレンダー連動
+      // 営業アタック項目の承認
+      if (item.targetSheet === 'sales_attack') {
+        const upSales = upsertSalesAttackRecord_({
+          id: overrides.id !== undefined ? overrides.id : (item.matchedAuditionId || ''),
+          companyName: overrides.companyName !== undefined ? overrides.companyName : (item.companyName || item.auditionName),
+          companyType: overrides.companyType !== undefined ? overrides.companyType : (item.genre || '制作会社'),
+          contactName: overrides.contactName !== undefined ? overrides.contactName : '',
+          contactInfo: overrides.contactInfo !== undefined ? overrides.contactInfo : item.fromAddr,
+          status: overrides.status !== undefined ? overrides.status : item.status,
+          talentName: overrides.talentName !== undefined ? overrides.talentName : item.talentName,
+          notes: overrides.notes !== undefined ? overrides.notes : item.notes
+        }, { skipLock: true, autoIngest: true });
+
+        queueSheet.getRange(item.rowIndex, 22).setValue('applied');
+        queueSheet.getRange(item.rowIndex, 23).setValue(String(upSales.id || ''));
+        queueSheet.getRange(item.rowIndex, 24).setValue(nowIso);
+        if (upSales.beforeSnapshot) {
+          queueSheet.getRange(item.rowIndex, 27).setValue(JSON.stringify(upSales.beforeSnapshot));
+        }
+        results.push({
+          success: upSales.success,
+          inboxId: id,
+          decision: 'approve',
+          targetSheet: 'sales_attack',
+          auditionId: upSales.id,
+          updated: upSales.updated,
+          created: upSales.created,
+          calendarCleaned: 0
+        });
+        continue;
+      }
+
+      // オーディション項目の承認（beforeSnapshot保存付き）
+      const ss = getTargetSpreadsheet_();
+      const audSheet = ss.getSheetByName(SHEET_NAME);
+      const preMatch = audSheet ? findMatchingAuditionRow_(audSheet, {
+        id: overrides.id !== undefined ? overrides.id : (item.matchedAuditionId || ''),
+        talentName: overrides.talentName !== undefined ? overrides.talentName : item.talentName,
+        auditionName: overrides.auditionName !== undefined ? overrides.auditionName : item.auditionName
+      }) : null;
+      const beforeSnap = preMatch ? buildAuditionSnapshot_(preMatch.rowValues) : null;
+
       const merged = {
         id: overrides.id !== undefined ? overrides.id : (item.matchedAuditionId || ''),
         talentName: overrides.talentName !== undefined ? overrides.talentName : item.talentName,
@@ -1820,11 +2001,18 @@ function handleInboxAction_(data) {
       queueSheet.getRange(item.rowIndex, 22).setValue('applied');
       queueSheet.getRange(item.rowIndex, 23).setValue(String(upRes.id));
       queueSheet.getRange(item.rowIndex, 24).setValue(nowIso);
+      if (beforeSnap) {
+        queueSheet.getRange(item.rowIndex, 27).setValue(JSON.stringify(beforeSnap));
+      }
+      if (upRes.calendarResult && upRes.calendarCleaned > 0) {
+        queueSheet.getRange(item.rowIndex, 28).setValue(JSON.stringify(upRes.calendarResult));
+      }
 
       results.push({
         success: true,
         inboxId: id,
         decision: 'approve',
+        targetSheet: 'audition',
         auditionId: upRes.id,
         updated: upRes.updated,
         created: upRes.created,
@@ -1904,7 +2092,7 @@ function handleParseText_(data) {
 // トリガー管理（初回1回GASエディタから実行）
 // ============================================================
 function setupAutoSyncTriggers() {
-  const managedHandlers = ['syncGmailAuditions', 'autoExpireOverdueAuditions', 'onAuditionFormSubmit'];
+  const managedHandlers = ['syncGmailAuditions', 'syncZeroTouchScheduled', 'autoExpireOverdueAuditions', 'onAuditionFormSubmit'];
   const existing = ScriptApp.getProjectTriggers();
   for (let i = 0; i < existing.length; i++) {
     if (managedHandlers.indexOf(existing[i].getHandlerFunction()) !== -1) {
@@ -1912,32 +2100,32 @@ function setupAutoSyncTriggers() {
     }
   }
 
-  // 15分間隔のGmail/フォーム自動同期
-  ScriptApp.newTrigger('syncGmailAuditions')
+  // 15分間隔のゼロタッチ全ソース自動収集（Gmail/下書き/営業/カレンダー/AgentHub/フォーム）
+  ScriptApp.newTrigger('syncZeroTouchScheduled')
     .timeBased()
     .everyMinutes(15)
     .create();
 
-  // 毎日朝7時の期限切れ自動クローズ＆カレンダー掃除
+  // 毎日朝7時の真30日超過自動クローズ＆カレンダー掃除
   ScriptApp.newTrigger('autoExpireOverdueAuditions')
     .timeBased()
     .everyDays(1)
     .atHour(7)
     .create();
 
-  // スプレッドシートのフォーム送信トリガー（フォーム連携済なら自動発火）
+  // スプレッドシートのフォーム送信トリガー
   const ss = getTargetSpreadsheet_();
   ScriptApp.newTrigger('onAuditionFormSubmit')
     .forSpreadsheet(ss)
     .onFormSubmit()
     .create();
 
-  Logger.log('Auto-sync triggers configured: syncGmailAuditions (15m), autoExpireOverdueAuditions (daily 7:00), onAuditionFormSubmit (spreadsheet)');
-  return { success: true, triggers: managedHandlers };
+  Logger.log('Auto-sync triggers configured: syncZeroTouchScheduled (15m), autoExpireOverdueAuditions (daily 7:00), onAuditionFormSubmit (spreadsheet)');
+  return { success: true, triggers: ['syncZeroTouchScheduled', 'autoExpireOverdueAuditions', 'onAuditionFormSubmit'] };
 }
 
 function removeAutoSyncTriggers() {
-  const managedHandlers = ['syncGmailAuditions', 'autoExpireOverdueAuditions', 'onAuditionFormSubmit'];
+  const managedHandlers = ['syncGmailAuditions', 'syncZeroTouchScheduled', 'autoExpireOverdueAuditions', 'onAuditionFormSubmit'];
   const existing = ScriptApp.getProjectTriggers();
   let removed = 0;
   for (let i = 0; i < existing.length; i++) {

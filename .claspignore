@@ -4,6 +4,7 @@
 !Config.js
 !gas_webapp_api.js
 !gas_auto_sync.js
+!gas_zero_touch.js
 !gas_obsidian_export.js
 !gas_audition_weekly.js
 !talent_survey.html

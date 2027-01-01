@@ -69,6 +69,12 @@ function doPost(e) {
     if (postMode === 'parse_text') {
       return jsonResponse_(handleParseText_(data));
     }
+    if (postMode === 'expire_now') {
+      return jsonResponse_(runAutoExpireOverdueAuditions_(data));
+    }
+    if (postMode === 'agent_event') {
+      return jsonResponse_(ingestAgentEvent_(data));
+    }
 
     // 個人キーが送られてきた場合は本人性を検証し、名前はサーバ側で確定する（なりすまし・上書き事故防止）
     if (data.sheetType === 'talent_survey' && data.surveyKey) {
@@ -192,86 +198,11 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
     
-    // 営業アタックシートへの追加・更新（Upsert）処理
+    // 営業アタックシートへの正規化Upsert（16列A:P維持・重複ゼロ）
     if (data.sheetType === 'sales_attack' || data.sheetType === 'sales_attack_update' || data.action === 'update_sales_attack') {
-      const sheet = ss.getSheetByName('営業アタック');
-      if (!sheet) {
-        return ContentService
-          .createTextOutput(JSON.stringify({ success: false, error: '営業アタックシートが見つかりません' }))
-          .setMimeType(ContentService.MimeType.JSON);
-      }
-      const lastRow = sheet.getLastRow();
-      const targetId = String(data.id || data.ID || '').trim();
-      const targetCompany = String(data.companyName || '').trim();
-      
-      let foundRow = -1;
-      if (lastRow > 1) {
-        const rowValues = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
-        for (let i = 0; i < rowValues.length; i++) {
-          const cId = String(rowValues[i][0]).trim();
-          const cComp = String(rowValues[i][1]).trim();
-          if (targetId && (cId === targetId || String(Number(cId)) === String(Number(targetId)))) {
-            foundRow = i + 2;
-            break;
-          }
-          if (targetCompany && cComp === targetCompany) {
-            foundRow = i + 2;
-            break;
-          }
-        }
-      }
-
-      // 既存レコードの更新
-      if (foundRow > 1) {
-        const curRow = sheet.getRange(foundRow, 1, 1, 15).getValues()[0];
-        const actualId = curRow[0] || targetId;
-        const origRegDate = curRow[13] || today;
-        
-        sheet.getRange(foundRow, 1, 1, 15).setValues([[
-          actualId,
-          data.companyName !== undefined ? data.companyName : curRow[1],
-          data.companyType !== undefined ? data.companyType : curRow[2],
-          data.contactName !== undefined ? data.contactName : curRow[3],
-          data.contactInfo !== undefined ? data.contactInfo : curRow[4],
-          data.lastApproachDate !== undefined ? data.lastApproachDate : curRow[5],
-          data.approachMethod !== undefined ? data.approachMethod : curRow[6],
-          data.nextApproachDate !== undefined ? data.nextApproachDate : curRow[7],
-          data.nextApproachAction !== undefined ? data.nextApproachAction : curRow[8],
-          data.status !== undefined ? data.status : curRow[9],
-          data.talentName !== undefined ? data.talentName : curRow[10],
-          data.rating !== undefined ? data.rating : curRow[11],
-          data.notes !== undefined ? data.notes : curRow[12],
-          origRegDate,
-          today
-        ]]);
-        
-        return ContentService
-          .createTextOutput(JSON.stringify({ success: true, id: actualId, updated: true, row: foundRow }))
-          .setMimeType(ContentService.MimeType.JSON);
-      }
-
-      // 新規追加 (Create)
-      const nextId = lastRow > 1 ? Number(sheet.getRange(lastRow, 1).getValue()) + 1 : 1;
-      sheet.appendRow([
-        nextId,
-        data.companyName || '',        // B: 社名
-        data.companyType || '',        // C: アプローチ先種別
-        data.contactName || '',        // D: 担当者名
-        data.contactInfo || '',        // E: 連絡先
-        data.lastApproachDate || '',   // F: 最終アプローチ日
-        data.approachMethod || '',     // G: アプローチ方法
-        data.nextApproachDate || '',   // H: 次回アクション予定日
-        data.nextApproachAction || '', // I: 次回アクション内容
-        data.status || '未アプローチ',  // J: アタックステータス
-        data.talentName || '',         // K: 提案タレント
-        data.rating || '',             // L: 確度/感触
-        data.notes || '',              // M: 備考/メモ
-        today,                         // N: 登録日
-        today                          // O: 更新日
-      ]);
-      
+      const salesRes = upsertSalesAttackRecord_(data, { autoIngest: false });
       return ContentService
-        .createTextOutput(JSON.stringify({ success: true, id: nextId, created: true }))
+        .createTextOutput(JSON.stringify(salesRes))
         .setMimeType(ContentService.MimeType.JSON);
     }
     
@@ -470,7 +401,11 @@ function doGet(e) {
   }
 
   if (action === 'inbox') {
-    return jsonResponse_(getInboxPayload_(e && e.parameter && e.parameter.status));
+    return jsonResponse_(getInboxPayload_(
+      e && e.parameter && e.parameter.status,
+      e && e.parameter && e.parameter.source,
+      e && e.parameter && e.parameter.target
+    ));
   }
   
   return ContentService
@@ -1891,80 +1826,11 @@ function extractActionDeadlineDatesGas_(actionText, refDate, todayStart) {
 }
 
 function autoExpireOverdueAuditions() {
-  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const sheet = ss.getSheetByName(SHEET_NAME);
-  if (!sheet || sheet.getLastRow() < 2) return { success: true, updated: 0 };
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayStr = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyy/MM/dd');
-  const maxDt = arr => arr.length ? new Date(Math.max.apply(null, arr.map(x => x.getTime()))) : null;
-  const minDt = arr => arr.length ? new Date(Math.min.apply(null, arr.map(x => x.getTime()))) : null;
-  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 17).getValues();
-  let updated = 0;
-  for (let i = 0; i < values.length; i++) {
-    const row = values[i];
-    const status = String(row[7] || '').trim();
-    const result = String(row[10] || '').trim();
-    if (!String(row[1] || '').trim() && !String(row[3] || '').trim()) continue;
-    if (status === '完了' || status === '受注' || status === '出演確定' ||
-        result === '合格' || result === '出演決定' ||
-        result.indexOf('不合格') === 0 || result.indexOf('見送り') === 0 || result.indexOf('辞退') === 0) continue;
-    const maxRes = maxDt(extractAllDatesGas_(row[15]));
-    const maxAud = maxDt(extractAllDatesGas_(row[6]));
-    const relText = String(row[16] || '');
-    const relDts = extractAllDatesGas_(relText);
-    const maxRel = maxDt(relDts);
-    const minRel = minDt(relDts);
-    const maxDl = maxDt(extractAllDatesGas_(row[5]));
-    let expired = false;
-    if (maxRes && maxRes < todayStart) expired = true;
-    else if (maxAud && maxAud < todayStart) expired = true;
-    else if (maxRel && maxRel < todayStart) expired = true;
-    else if (minRel && minRel < todayStart && /(撮影|本番)/.test(relText) && ['情報収集', '応募準備', '書類結果待ち'].indexOf(status) !== -1) expired = true;
-    else if (maxDl) {
-      const hasFuture = (maxAud && maxAud >= todayStart) || (maxRes && maxRes >= todayStart);
-      const daysSinceDl = Math.floor((todayStart.getTime() - maxDl.getTime()) / 86400000);
-      if ((['情報収集', '応募準備'].indexOf(status) !== -1 && maxDl < todayStart) || (!hasFuture && daysSinceDl >= 14)) expired = true;
-    }
-    if (!expired && ['応募準備', '書類結果待ち', '2次以降AD', '結果待ち'].indexOf(status) !== -1) {
-      const allSchedDts = []
-        .concat(extractAllDatesGas_(row[5]))
-        .concat(extractAllDatesGas_(row[6]))
-        .concat(extractAllDatesGas_(row[15]))
-        .concat(extractAllDatesGas_(row[16]));
-      const metaDts = extractAllDatesGas_(row[13]).concat(extractAllDatesGas_(row[12]));
-      const maxMeta = maxDt(metaDts);
-      let baseDt = maxDt(allSchedDts);
-      if (baseDt && baseDt >= todayStart) {
-        baseDt = null;
-      } else {
-        if (!baseDt) {
-          const actionDts = extractActionDeadlineDatesGas_(row[9], maxMeta, todayStart);
-          baseDt = maxDt(actionDts);
-          if (baseDt && baseDt >= todayStart) baseDt = null;
-        }
-        if (!baseDt) baseDt = maxMeta;
-        if (baseDt && Math.floor((todayStart.getTime() - baseDt.getTime()) / 86400000) >= 30) {
-          expired = true;
-        }
-      }
-    }
-    if (expired) {
-      const rIdx = i + 2;
-      sheet.getRange(rIdx, 8).setValue('完了');
-      sheet.getRange(rIdx, 11).setValue('不合格');
-      sheet.getRange(rIdx, 14).setValue(todayStr);
-      try {
-        if (typeof cleanupRejectedCalendarEvents_ === 'function') {
-          cleanupRejectedCalendarEvents_(row[1], row[3]);
-        }
-      } catch (calErr) {
-        Logger.log('autoExpireOverdueAuditions calendar cleanup error: ' + calErr.message);
-      }
-      updated++;
-    }
+  if (typeof runAutoExpireOverdueAuditions_ === 'function') {
+    const res = runAutoExpireOverdueAuditions_({ days: 30, dryRun: false });
+    Logger.log('autoExpireOverdueAuditions (30d engine) closed: ' + res.closedCount + ', calCleaned: ' + res.calendarCleaned);
+    return res;
   }
-  Logger.log('autoExpireOverdueAuditions updated: ' + updated);
-  return { success: true, updated: updated };
+  return { success: false, error: 'runAutoExpireOverdueAuditions_ not loaded' };
 }
 
