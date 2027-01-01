@@ -70,24 +70,51 @@
     padding: 10px 14px !important;
     gap: 8px !important;
   }
+  .sync-status-left {
+    width: 100% !important;
+  }
   .sync-status-sub {
     display: none !important;
+  }
+  .sync-sources-strip {
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    width: 100% !important;
+    padding-bottom: 2px !important;
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .sync-sources-strip::-webkit-scrollbar {
+    display: none;
   }
   .sync-status-actions {
     width: 100% !important;
     display: grid !important;
-    grid-template-columns: 1fr 1fr !important;
-    gap: 8px !important;
+    grid-template-columns: repeat(3, 1fr) !important;
+    gap: 6px !important;
   }
+  .btn-sync-activity,
   .btn-sync-inbox,
   .btn-sync-now {
     justify-content: center !important;
-    min-height: 38px !important;
-    padding: 6px 10px !important;
-    font-size: 0.76rem !important;
+    min-height: 36px !important;
+    padding: 6px 8px !important;
+    font-size: 0.72rem !important;
   }
   .btn-sync-add {
     display: none !important; /* モバイルでは右下のFABで新規登録 */
+  }
+  .auto-activity-item {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 8px !important;
+  }
+  .auto-activity-right {
+    width: 100% !important;
+    justify-content: space-between !important;
+  }
+  .sales-auto-bar {
+    padding: 12px 14px !important;
   }
   .kbd-hint {
     display: none !important;

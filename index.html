@@ -8,8 +8,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Noto+Sans+JP:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20270101_3">
-    <link rel="stylesheet" href="mobile.css?v=20270101_3">
+    <link rel="stylesheet" href="style.css?v=20270101_4">
+    <link rel="stylesheet" href="mobile.css?v=20270101_4">
 </head>
 <body>
     <!-- Sidebar -->
@@ -94,21 +94,33 @@
             <div class="current-date" id="currentDate"></div>
         </header>
 
-        <!-- Auto-Sync Status Bar -->
+        <!-- Multi-Source Live Auto-Sync Status Strip -->
         <div class="sync-status-bar" id="syncStatusBar">
             <div class="sync-status-left">
-                <span class="sync-dot synced" id="syncDot" aria-hidden="true"></span>
-                <span class="sync-status-text" id="syncStatusText">同期状態を確認中...</span>
-                <span class="sync-status-sub" id="syncStatusSub"></span>
+                <div class="sync-status-main-row">
+                    <span class="sync-dot synced" id="syncDot" aria-hidden="true"></span>
+                    <span class="sync-status-text" id="syncStatusText">同期状態を確認中...</span>
+                    <span class="sync-status-sub" id="syncStatusSub"></span>
+                </div>
+                <div class="sync-sources-strip" id="syncSourcesStrip">
+                    <button type="button" class="sync-source-pill" data-src="gmail" onclick="openInboxDrawer('applied','gmail')" title="メール自動検知の履歴を見る"><span class="src-dot active"></span>📧 メール<span class="src-count hidden">0</span></button>
+                    <button type="button" class="sync-source-pill" data-src="calendar" onclick="openInboxDrawer('applied','calendar')" title="カレンダー自動取込の履歴を見る"><span class="src-dot active"></span>📅 カレンダー<span class="src-count hidden">0</span></button>
+                    <button type="button" class="sync-source-pill" data-src="sales" onclick="openInboxDrawer('applied','sales')" title="営業自動収集の履歴を見る"><span class="src-dot active"></span>💼 営業<span class="src-count hidden">0</span></button>
+                    <button type="button" class="sync-source-pill" data-src="agentHub" onclick="openInboxDrawer('applied','agent_hub')" title="Muse / Grok連携の履歴を見る"><span class="src-dot muted"></span>🤖 Muse/Grok<span class="src-count hidden">0</span></button>
+                    <button type="button" class="sync-source-pill" data-src="autoExpire" onclick="openInboxDrawer('expired','auto_expire')" title="30日超過の自動クローズ一覧を見る"><span class="src-dot active"></span>🧹 自動クローズ<span class="src-count hidden">0</span></button>
+                </div>
             </div>
             <div class="sync-status-actions">
-                <button type="button" class="btn-sync-inbox" id="btnOpenInbox" onclick="openInboxDrawer()" title="自動検知レビューを開く (ショートカット: I)">
-                    <span>📥 自動検知レビュー</span>
+                <button type="button" class="btn-sync-activity" id="btnOpenActivityLog" onclick="openInboxDrawer('applied')" title="最近の自動反映ログを見る">
+                    <span>⚡ 活動ログ</span>
+                </button>
+                <button type="button" class="btn-sync-inbox" id="btnOpenInbox" onclick="openInboxDrawer('pending')" title="要確認アイテムを開く (ショートカット: I)">
+                    <span>🔔 要確認</span>
                     <span class="sync-inbox-badge hidden" id="inboxPendingBadge">0</span>
                 </button>
-                <button type="button" class="btn-sync-now" id="btnSyncNow" onclick="triggerManualSync()" title="メール・フォームを今すぐ同期">
+                <button type="button" class="btn-sync-now" id="btnSyncNow" onclick="triggerManualSync(7)" title="全ソースを今すぐ同期">
                     <span class="sync-now-icon" id="syncNowIcon">🔄</span>
-                    <span id="syncNowLabel">メール/フォーム今すぐ同期</span>
+                    <span id="syncNowLabel">今すぐ全ソース同期</span>
                 </button>
                 <button type="button" class="btn btn-primary btn-sync-add" onclick="openAddModal()" title="新規案件登録 (ショートカット: N)">
                     <span>＋ 新規登録</span>
@@ -155,6 +167,21 @@
                     </div>
                     <div class="card-body" id="dashDeadlines"></div>
                 </div>
+            </div>
+
+            <!-- 最近の自動アップデート (Zero-Touch Auto-Activity Feed + 1-Click Undo) -->
+            <div class="card auto-activity-card hidden" id="autoActivityCard">
+                <div class="card-header auto-activity-header">
+                    <div class="auto-activity-title-group">
+                        <h3><span class="accent-letter">A</span>UTO-SYNC FEED</h3>
+                        <span class="card-subtitle" id="autoActivitySubtitle">メール・カレンダー・営業・Agentから自動反映された最新履歴</span>
+                    </div>
+                    <div class="auto-activity-header-actions">
+                        <button type="button" class="btn btn-secondary btn-xs" onclick="triggerAutoExpireNow()" title="30日以上期限を過ぎた未完了案件を自動クローズ">🧹 30日超過整理</button>
+                        <button type="button" class="btn btn-secondary btn-xs" onclick="openInboxDrawer('applied')">すべて見る →</button>
+                    </div>
+                </div>
+                <div class="card-body auto-activity-list" id="autoActivityList"></div>
             </div>
 
             <!-- Stagnant & Alert Panel (長期放置・書類結果待ち・締切超過) -->
@@ -411,8 +438,23 @@
                     <button class="filter-btn" data-sfilter="代理店">代理店</button>
                     <button class="filter-btn" data-sfilter="キャスティング会社">キャスティング</button>
                     <button class="filter-btn" data-sfilter="クライアント直">クライアント直</button>
+                    <button class="filter-btn" data-sfilter="テレビ局">テレビ局</button>
+                    <button class="filter-btn" data-sfilter="メディア">メディア</button>
+                    <button type="button" class="filter-btn" id="btnSalesAutoOnly" onclick="toggleSalesAutoOnly()">✨ 自動収集のみ</button>
                 </div>
                 <button class="btn btn-primary" onclick="openSalesAddModal()">＋ アタック追加</button>
+            </div>
+
+            <!-- 営業自動収集サマリーバー -->
+            <div class="sales-auto-bar" id="salesAutoBar">
+                <div class="sales-auto-bar-left">
+                    <span class="sales-auto-bar-title">💼 営業自動収集</span>
+                    <span class="sales-auto-bar-desc" id="salesAutoBarDesc">メール・カレンダー・Agentから営業先とアプローチ履歴を自動蓄積中</span>
+                </div>
+                <div class="sales-auto-bar-actions">
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="openInboxDrawer('applied','sales')">⚡ 営業の自動反映ログ</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync(7)">🔄 今すぐ同期</button>
+                </div>
             </div>
 
             <div class="action-panel" id="salesActionPanel" style="margin-bottom:20px;">
@@ -1047,42 +1089,54 @@
         </div>
     </div>
 
-    <!-- 自動検知レビュー ドロワー (Email / Form Inbox) -->
+    <!-- 自動アップデート & 要確認 ドロワー (Zero-Touch Activity + Review) -->
     <div class="inbox-overlay" id="syncInboxOverlay" onclick="closeInboxDrawer()"></div>
-    <aside class="inbox-drawer" id="syncInboxDrawer" aria-label="自動検知レビュー">
+    <aside class="inbox-drawer" id="syncInboxDrawer" aria-label="自動アップデートと要確認">
         <div class="inbox-drawer-header">
             <div class="inbox-drawer-title-group">
-                <span class="inbox-eyebrow">AUTO-SYNC INBOX</span>
-                <h2>📥 メール・フォーム自動検知レビュー</h2>
+                <span class="inbox-eyebrow">ZERO-TOUCH AUTO-SYNC</span>
+                <h2>⚡ 自動アップデート &amp; 要確認</h2>
             </div>
             <button type="button" class="modal-close" onclick="closeInboxDrawer()" aria-label="閉じる">✕</button>
         </div>
         <div class="inbox-drawer-toolbar">
             <div class="inbox-tabs" id="inboxTabs">
-                <button type="button" class="inbox-tab active" data-inbox-tab="pending" onclick="setInboxTab('pending')">
-                    未承認 <span class="inbox-tab-count" id="inboxCountPending">0</span>
+                <button type="button" class="inbox-tab active" data-inbox-tab="applied" onclick="setInboxTab('applied')">
+                    ⚡ 自動反映済 <span class="inbox-tab-count" id="inboxCountApplied">0</span>
                 </button>
-                <button type="button" class="inbox-tab" data-inbox-tab="applied" onclick="setInboxTab('applied')">
-                    反映済 <span class="inbox-tab-count" id="inboxCountApplied">0</span>
+                <button type="button" class="inbox-tab" data-inbox-tab="pending" onclick="setInboxTab('pending')">
+                    🔔 要確認 <span class="inbox-tab-count" id="inboxCountPending">0</span>
+                </button>
+                <button type="button" class="inbox-tab" data-inbox-tab="expired" onclick="setInboxTab('expired')">
+                    🧹 自動クローズ <span class="inbox-tab-count" id="inboxCountExpired">0</span>
                 </button>
                 <button type="button" class="inbox-tab" data-inbox-tab="dismissed" onclick="setInboxTab('dismissed')">
                     却下済 <span class="inbox-tab-count" id="inboxCountDismissed">0</span>
                 </button>
             </div>
+            <div class="inbox-source-filters" id="inboxSourceFilters">
+                <button type="button" class="inbox-src-chip active" data-inbox-src="all" onclick="setInboxSourceFilter('all')">すべて</button>
+                <button type="button" class="inbox-src-chip" data-inbox-src="gmail" onclick="setInboxSourceFilter('gmail')">📧 メール</button>
+                <button type="button" class="inbox-src-chip" data-inbox-src="calendar" onclick="setInboxSourceFilter('calendar')">📅 カレンダー</button>
+                <button type="button" class="inbox-src-chip" data-inbox-src="sales" onclick="setInboxSourceFilter('sales')">💼 営業</button>
+                <button type="button" class="inbox-src-chip" data-inbox-src="agent_hub" onclick="setInboxSourceFilter('agent_hub')">🤖 Agent</button>
+                <button type="button" class="inbox-src-chip" data-inbox-src="auto_expire" onclick="setInboxSourceFilter('auto_expire')">🧹 自動クローズ</button>
+            </div>
             <div class="inbox-toolbar-actions">
-                <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync(7)">🔄 再同期</button>
-                <button type="button" class="btn btn-secondary btn-xs" id="btnSyncBackfill30" onclick="triggerManualSync(30)" title="過去30日間のメールを遡って再スキャン">🗓️ 30日遡り同期</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="triggerManualSync(7)">🔄 今すぐ同期</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnSyncBackfill30" onclick="triggerManualSync(30)" title="過去30日間のメール・予定を遡って再スキャン">🗓️ 30日遡り</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnExpireNow" onclick="triggerAutoExpireNow()" title="30日以上期限超過の未完了案件を自動クローズ">🧹 30日超過整理</button>
                 <button type="button" class="btn btn-primary btn-xs hidden" id="btnApproveAllInbox" onclick="approveAllPendingInbox()">✅ すべて承認</button>
             </div>
         </div>
         <div class="inbox-drawer-body" id="inboxList">
             <div class="empty-state">
-                <div class="empty-icon">📥</div>
-                <p>自動検知キューを読み込み中...</p>
+                <div class="empty-icon">⚡</div>
+                <p>自動アップデート履歴を読み込み中...</p>
             </div>
         </div>
     </aside>
 
-    <script src="app.js?v=20270101_3"></script>
+    <script src="app.js?v=20270101_4"></script>
 </body>
 </html>

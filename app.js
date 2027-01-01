@@ -164,17 +164,24 @@ let syncApiAvailable = null; // null: checking, true: ready, false: standby (pre
 let syncStatusData = {
   lastSyncedAt: null,
   autoSyncEnabled: false,
+  autoApplyMode: 'smart',
   pendingCount: 0,
   appliedCount: 0,
   dismissedCount: 0,
-  lastSummary: null
+  expiredCount: 0,
+  lastSummary: null,
+  sources: null,
+  recentApplied: []
 };
 let inboxItems = [];
-let inboxCounts = { pending: 0, applied: 0, dismissed: 0 };
-let inboxTab = 'pending';
+let inboxCounts = { pending: 0, applied: 0, dismissed: 0, expired: 0 };
+let inboxTab = 'applied';
+let inboxSourceFilter = 'all';
 let isManualSyncing = false;
 let editingInboxId = null;
 let addModalMode = 'form';
+let salesAutoOnly = false;
+const SALES_STATUS_ORDER = ['未アプローチ', 'コンタクト中', '面談済', '案件検討中', 'WS講師依頼済', '受注・決定', '休眠'];
 
 // ===== Data Fetch =====
 async function fetchWithTimeout(url, options = {}, timeout = 5000, responseType = 'json') {
@@ -1669,10 +1676,10 @@ document.addEventListener('DOMContentLoaded', () => {
     renderSalesAttackAll();
   });
 
-  // Sales Type Filter
-  document.querySelectorAll('#salesTypeFilter .filter-btn').forEach(btn => {
+  // Sales Type Filter (exclude toggle buttons without data-sfilter)
+  document.querySelectorAll('#salesTypeFilter .filter-btn[data-sfilter]').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#salesTypeFilter .filter-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('#salesTypeFilter .filter-btn[data-sfilter]').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       salesFilter = btn.dataset.sfilter;
       renderSalesAttackAll();
@@ -2808,30 +2815,66 @@ function renderNews() {
 }
 
 // ===== Sales Attack Render Functions =====
+function detectSalesAutoSource(d) {
+  const combined = `${d['タグ'] || ''} ${d['備考/メモ'] || ''}`;
+  if (/\[自動:?(?:Gmail|メール|gmail)/i.test(combined)) return { type: 'gmail', label: '📧 メール自動' };
+  if (/\[自動:?(?:Calendar|カレンダー|calendar)/i.test(combined)) return { type: 'calendar', label: '📅 カレンダー自動' };
+  if (/\[自動:?(?:Agent|Muse|Grok|agent_hub)/i.test(combined)) return { type: 'agent_hub', label: '🤖 Agent自動' };
+  if (/自動収集|自動登録|\[自動/.test(combined)) return { type: 'auto', label: '⚡ 自動収集' };
+  return null;
+}
+
+function toggleSalesAutoOnly() {
+  salesAutoOnly = !salesAutoOnly;
+  const btn = document.getElementById('btnSalesAutoOnly');
+  if (btn) btn.classList.toggle('active', salesAutoOnly);
+  renderSalesAttackAll();
+}
+
+function renderSalesAutoBar() {
+  const descEl = document.getElementById('salesAutoBarDesc');
+  if (!descEl) return;
+  const allSales = allSalesAttackData || [];
+  const autoRows = allSales.filter(d => detectSalesAutoSource(d) !== null);
+  const srcSales = syncStatusData.sources && syncStatusData.sources.sales;
+  const parts = [];
+  parts.push(`全${allSales.length}社（うち自動収集タグ付 ${autoRows.length}社）`);
+  if (srcSales && Number(srcSales.count) > 0) {
+    parts.push(`直近の自動反映 ${srcSales.count}件`);
+  }
+  descEl.textContent = parts.join(' ｜ ') + ' — メール・カレンダー・Agentから自動蓄積中';
+}
+
 function getFilteredSalesAttack() {
   let data = allSalesAttackData || [];
   // タレントフィルター (提案タレントに指定のタレントが含まれるか)
   if (currentTalent !== 'all') {
     data = data.filter(d => (d['提案タレント'] || '').includes(currentTalent));
   }
-  // 種別フィルター (制作会社, 代理店, キャスティング会社, クライアント直)
+  // 種別フィルター (制作会社, 代理店, キャスティング会社, クライアント直, テレビ局, メディア)
   if (salesFilter !== 'all') {
     data = data.filter(d => d['アプローチ先種別'] === salesFilter);
+  }
+  // 自動収集のみフィルター
+  if (salesAutoOnly) {
+    data = data.filter(d => detectSalesAutoSource(d) !== null);
   }
   // 検索クエリ
   if (salesSearch) {
     const q = salesSearch.toLowerCase();
-    data = data.filter(d => 
+    data = data.filter(d =>
       (d['社名'] || '').toLowerCase().includes(q) ||
       (d['担当者名'] || '').toLowerCase().includes(q) ||
       (d['提案タレント'] || '').toLowerCase().includes(q) ||
-      (d['備考/メモ'] || '').toLowerCase().includes(q)
+      (d['備考/メモ'] || '').toLowerCase().includes(q) ||
+      (d['タグ'] || '').toLowerCase().includes(q)
     );
   }
   return data;
 }
 
 function renderSalesAttackAll() {
+  renderSalesAutoBar();
   renderSalesAttackToDo();
   renderSalesAttackKanban();
   renderSalesAttackList();
@@ -2841,29 +2884,31 @@ function renderSalesAttackToDo() {
   const el = document.getElementById('salesTodoList');
   const countEl = document.getElementById('salesActionCount');
   if (!el) return;
-  
+
   const data = getFilteredSalesAttack().filter(d => d['次回アクション予定日']);
-  
+
   // 日付昇順でソート
   data.sort((a, b) => {
     const da = parseDate(a['次回アクション予定日']) || new Date(8640000000000000);
     const db = parseDate(b['次回アクション予定日']) || new Date(8640000000000000);
     return da - db;
   });
-  
+
   const activeToDo = data.slice(0, 6);
   if (countEl) countEl.textContent = data.length;
-  
+
   if (!activeToDo.length) {
     el.innerHTML = '<div class="empty-state" style="padding:20px;grid-column:1/-1;"><p>📅 次回アクション予定のToDoはありません</p></div>';
     return;
   }
-  
+
   el.innerHTML = activeToDo.map(d => {
     const rating = d['確度/感触'] || 'C';
     const ratingClass = `rating-${rating.toLowerCase()}`;
     const daysLeft = daysUntil(d['次回アクション予定日']);
-    
+    const salesId = d['ID'] || d['id'] || d['Row'] || d['社名'];
+    const autoSrc = detectSalesAutoSource(d);
+
     let urgencyClass = 'upcoming';
     let dateLabel = `${daysLeft}日後`;
     if (daysLeft < 0) {
@@ -2876,12 +2921,12 @@ function renderSalesAttackToDo() {
       urgencyClass = 'today';
       dateLabel = '⏰ 明日';
     }
-    
+
     const talentBadge = d['提案タレント'] ? d['提案タレント'].split(',').map(t => `<span class="talent-badge-sm" style="background:${talentColor(t.trim())};margin-right:2px;">${escapeHtml(t.trim())}</span>`).join('') : '';
-    
-    return `<div class="sales-todo-card ${urgencyClass}">
+
+    return `<div class="sales-todo-card clickable ${urgencyClass}" onclick="openSalesEditModal('${escapeHtml(salesId)}')" title="クリックして営業アタックを編集">
       <div class="sales-todo-head">
-        <span class="sales-todo-company">${escapeHtml(d['社名'])}</span>
+        <span class="sales-todo-company">${escapeHtml(d['社名'])}${autoSrc ? ` <span class="sales-auto-badge">${escapeHtml(autoSrc.label)}</span>` : ''}</span>
         <span class="sales-todo-date ${urgencyClass}">${fmtDate(d['次回アクション予定日'])} (${dateLabel})</span>
       </div>
       <div class="sales-todo-body">👉 ${escapeHtml(d['次回アクション内容'] || 'アクション未定')}</div>
@@ -2897,7 +2942,7 @@ function renderSalesAttackToDo() {
 
 function renderSalesAttackKanban() {
   const data = [...getFilteredSalesAttack()];
-  
+
   data.sort((a, b) => {
     const da = parseDate(a['最終アプローチ日']);
     const db = parseDate(b['最終アプローチ日']);
@@ -2916,7 +2961,7 @@ function renderSalesAttackKanban() {
     '受注・決定': [],
     '休眠': []
   };
-  
+
   data.forEach(d => {
     const status = d['アタックステータス'] || '未アプローチ';
     if (buckets[status]) {
@@ -2925,7 +2970,7 @@ function renderSalesAttackKanban() {
       buckets['未アプローチ'].push(d);
     }
   });
-  
+
   const keyMap = {
     '未アプローチ': 'unapproached',
     'コンタクト中': 'contact',
@@ -2935,34 +2980,36 @@ function renderSalesAttackKanban() {
     '受注・決定': 'ordered',
     '休眠': 'dormant'
   };
-  
+
   Object.entries(buckets).forEach(([status, list]) => {
     const key = keyMap[status];
     const container = document.getElementById(`scards-${key}`);
     const countEl = document.getElementById(`scount-${key}`);
     const column = container?.closest('.kanban-column');
     if (!container) return;
-    
+
     container.innerHTML = list.map(d => {
       const rating = d['確度/感触'] || 'C';
       const ratingClass = `rating-${rating.toLowerCase()}`;
       const method = d['アプローチ方法'] ? ` <span style="font-size:.65rem;color:var(--text-muted)">(${escapeHtml(d['アプローチ方法'])})</span>` : '';
       const talentBadge = d['提案タレント'] ? d['提案タレント'].split(',').map(t => `<span class="talent-badge-sm" style="background:${talentColor(t.trim())};margin-top:4px;display:inline-block;margin-right:2px;">${escapeHtml(t.trim())}</span>`).join('') : '';
-      
+      const autoSrc = detectSalesAutoSource(d);
+
       let imageLink = '';
       const rawNotes = d['備考/メモ'] || '';
       const imgMatch = rawNotes.match(/(https:\/\/drive\.google\.com\/[^\s]+)/);
       if (imgMatch) {
         const safeUrl = encodeURI(imgMatch[0]);
-        imageLink = `<div style="margin-top:6px;"><a href="${safeUrl}" target="_blank" style="font-size:.65rem;color:var(--accent);text-decoration:none;">🖼️ 名刺画像</a></div>`;
+        imageLink = `<div style="margin-top:6px;"><a href="${safeUrl}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="font-size:.65rem;color:var(--accent);text-decoration:none;">🖼️ 名刺画像</a></div>`;
       }
-      
+
       const salesId = d['ID'] || d['id'] || d['社名'];
-      
-      return `<div class="sales-kanban-card" draggable="true" data-sales-id="${escapeHtml(salesId)}" data-company="${escapeHtml(d['社名'])}">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+
+      return `<div class="sales-kanban-card clickable" draggable="true" data-sales-id="${escapeHtml(salesId)}" data-company="${escapeHtml(d['社名'])}" onclick="openSalesEditModal('${escapeHtml(salesId)}')">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap;">
           <span class="sales-prob-badge" style="background:var(--bg-alt);font-size:.62rem">${escapeHtml(d['アプローチ先種別'])}</span>
-          <button onclick="event.stopPropagation();openSalesEditModal('${escapeHtml(salesId)}')" title="編集" style="background:none;border:none;cursor:pointer;font-size:.78rem;color:var(--text-muted);padding:1px 4px;border-radius:4px;">✏️</button>
+          ${autoSrc ? `<span class="sales-auto-badge">${escapeHtml(autoSrc.label)}</span>` : ''}
+          <button type="button" onclick="event.stopPropagation();openSalesEditModal('${escapeHtml(salesId)}')" title="編集" style="background:none;border:none;cursor:pointer;font-size:.78rem;color:var(--text-muted);padding:1px 4px;border-radius:4px;margin-left:auto;">✏️</button>
         </div>
         <div class="sales-kanban-card-title" style="margin-top:4px">${escapeHtml(d['社名'])}</div>
         <div class="sales-kanban-card-sub">
@@ -2976,7 +3023,7 @@ function renderSalesAttackKanban() {
         ${imageLink}
       </div>`;
     }).join('') || '<div style="text-align:center;color:var(--text-muted);font-size:.75rem;padding:30px 10px;border:1.5px dashed var(--border);border-radius:var(--radius);margin-top:4px">ここにドロップ</div>';
-    
+
     if (countEl) countEl.textContent = list.length;
 
     // 営業カンバンカラムのD&D初期化
@@ -3017,41 +3064,53 @@ function renderSalesAttackKanban() {
   });
 }
 
-// 営業カンバンのステータスドロップ処理
-async function handleSalesKanbanDrop(companyName, newStatus) {
-  const item = allSalesAttackData.find(d => String(d['社名']) === String(companyName));
-  if (!item) return;
-  if (item['アタックステータス'] === newStatus) return;
+// 営業アタック ステータス即時更新（カンバン・テーブル共通・ロールバック対応）
+async function quickUpdateSalesStatus(salesId, companyName, newStatus) {
+  const item = allSalesAttackData.find(d =>
+    (salesId && (String(d['ID']) === String(salesId) || String(d['id']) === String(salesId) || String(d['Row']) === String(salesId))) ||
+    String(d['社名']) === String(companyName)
+  );
+  if (!item || item['アタックステータス'] === newStatus) return;
 
+  const prevStatus = item['アタックステータス'];
   item['アタックステータス'] = newStatus;
-  renderSalesAttackKanban();
-  renderSalesAttackList();
-  showToast(`💼 「${companyName}」を【${newStatus}】へ移動しました`);
+  renderSalesAttackAll();
+  showToast(`💼 「${item['社名']}」を【${newStatus}】へ更新しました`);
 
   if (hasGasUrl()) {
     try {
       const payload = {
         token: API_TOKEN,
         sheetType: 'sales_attack_update',
-        companyName: companyName,
+        id: item['ID'] || item['id'] || '',
+        companyName: item['社名'],
         status: newStatus
       };
-      await fetch(GAS_WEBAPP_URL, {
+      const res = await fetch(GAS_WEBAPP_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain' },
         body: JSON.stringify(payload)
       });
+      const json = await res.json();
+      if (!json.success) throw new Error(json.error || '更新に失敗しました');
     } catch (err) {
-      console.warn('Sales kanban update warning:', err);
+      item['アタックステータス'] = prevStatus;
+      renderSalesAttackAll();
+      showToast('❌ 営業ステータス更新エラーのため元に戻しました: ' + err.message);
     }
   }
+}
+
+// 営業カンバンのステータスドロップ処理
+async function handleSalesKanbanDrop(companyName, newStatus) {
+  await quickUpdateSalesStatus('', companyName, newStatus);
 }
 
 function renderSalesAttackList() {
   const el = document.getElementById('salesBody');
   if (!el) return;
   const data = [...getFilteredSalesAttack()];
-  
+
   // 最終アプローチ日の降順でソート（日付が空の場合は末尾へ）
   data.sort((a, b) => {
     const da = parseDate(a['最終アプローチ日']);
@@ -3061,14 +3120,19 @@ function renderSalesAttackList() {
     if (db) return 1;
     return 0;
   });
-  
+
   el.innerHTML = data.map(d => {
     const rating = d['確度/感触'] || '-';
     const ratingClass = rating !== '-' ? `rating-${rating.toLowerCase()}` : '';
     const dateStr = d['最終アプローチ日'] ? fmtDate(d['最終アプローチ日']) : '-';
     const nextDateStr = d['次回アクション予定日'] ? fmtDate(d['次回アクション予定日']) : '-';
     const nextAction = d['次回アクション内容'] ? `<div>${nextDateStr}: ${escapeHtml(d['次回アクション内容'])}</div>` : '-';
-    
+    const salesId = d['ID'] || d['id'] || d['Row'] || d['社名'];
+    const autoSrc = detectSalesAutoSource(d);
+    const curStatus = d['アタックステータス'] || '未アプローチ';
+    const statusOpts = SALES_STATUS_ORDER.map(st => `<option value="${escapeHtml(st)}"${curStatus === st ? ' selected' : ''}>${escapeHtml(st)}</option>`).join('');
+    const statusSelect = `<select class="inline-status-select" aria-label="営業ステータス変更" onchange="quickUpdateSalesStatus('${escapeHtml(salesId)}','${escapeHtml(d['社名'])}',this.value)">${statusOpts}</select>`;
+
     // 備考の画像リンク対応
     let notesText = escapeHtml(d['備考/メモ'] || '-');
     const rawNotes = d['備考/メモ'] || '';
@@ -3077,9 +3141,9 @@ function renderSalesAttackList() {
       const safeUrl = encodeURI(imgMatch[0]);
       notesText = notesText.replace(escapeHtml(imgMatch[0]), `<a href="${safeUrl}" target="_blank" rel="noopener">リンク</a>`);
     }
-    
+
     return `<tr>
-      <td data-label="社名" style="font-weight:700;">${escapeHtml(d['社名'])}</td>
+      <td data-label="社名" style="font-weight:700;">${escapeHtml(d['社名'])}${autoSrc ? `<div style="margin-top:3px;"><span class="sales-auto-badge">${escapeHtml(autoSrc.label)}</span></div>` : ''}</td>
       <td data-label="種別"><span class="type-badge" style="background:#6B7280">${escapeHtml(d['アプローチ先種別'])}</span></td>
       <td data-label="担当者">${escapeHtml(d['担当者名'] || '-')}</td>
       <td data-label="連絡先" style="font-size:.75rem;">${escapeHtml(d['連絡先'] || '-')}</td>
@@ -3087,15 +3151,15 @@ function renderSalesAttackList() {
       <td data-label="方法">${escapeHtml(d['アプローチ方法'] || '-')}</td>
       <td data-label="提案タレント">${d['提案タレント'] ? d['提案タレント'].split(',').map(t => `<span class="talent-badge-sm" style="background:${talentColor(t.trim())};margin-right:2px;">${escapeHtml(t.trim())}</span>`).join('') : '-'}</td>
       <td data-label="確度">${rating !== '-' ? `<span class="sales-rating-badge ${ratingClass}">${escapeHtml(rating)}</span>` : '-'}</td>
-      <td data-label="ステータス"><span class="status-badge status-prep">${escapeHtml(d['アタックステータス'])}</span></td>
+      <td data-label="ステータス">${statusSelect}</td>
       <td data-label="次回ToDo" style="font-size:.75rem;">${nextAction}</td>
-      <td data-label="備考" style="font-size:.75rem;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(d['備考/メモ'])}">${notesText}</td>
+      <td data-label="備考" style="font-size:.75rem;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(d['備考/メモ'])}">${notesText}</td>
       <td data-label="アクション">
         <div style="display:flex;gap:4px;align-items:center;">
-          <button class="btn btn-secondary btn-sm" onclick="openBriefingModal('${escapeHtml(d['ID'] || d['id'] || d['Row'])}')">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openBriefingModal('${escapeHtml(d['ID'] || d['id'] || d['Row'])}')">
             ブリーフィング
           </button>
-          <button class="btn btn-secondary btn-sm" onclick="openSalesEditModal('${escapeHtml(d['ID'] || d['id'] || d['Row'] || d['社名'])}')" title="編集">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openSalesEditModal('${escapeHtml(salesId)}')" title="編集">
             ✏️
           </button>
         </div>
@@ -4367,6 +4431,7 @@ function addAutoExpireExempt(key) {
 function buildGasUpdatePayload(item) {
   const rawId = String(item.ID || '').trim();
   const useId = rawId && allData.filter(x => String(x.ID || '').trim() === rawId).length === 1;
+  const nextActionVal = item['アクション'] || '';
   return {
     token: API_TOKEN,
     mode: 'update',
@@ -4381,6 +4446,8 @@ function buildGasUpdatePayload(item) {
     auditionDate: item['オーディション日'],
     status: item['ステータス'],
     owner: item['対応者'] || 'マネージャー',
+    nextAction: nextActionVal,
+    action: nextActionVal,
     result: item['結果'] || '未定',
     notes: item['備考'] || '',
     fileUrl: item['資料リンク'] || ''
@@ -4395,42 +4462,23 @@ function postGasUpdate(item) {
   });
 }
 
+// サーバー側 30日自動クローズを単一情報源とする（ブラウザ読込時の破壊的自動書込を停止）
 function processAutoExpiredAuditions() {
-  const exempt = getAutoExpireExemptMap();
   autoExpiredItems = [];
-  const toSync = [];
   allData.forEach(item => {
-    const key = getAutoExpireKey(item);
-    if (exempt[key]) return;
-    const reason = getAutoExpireReason(item);
-    if (!reason) return;
-    const prevStatus = item['ステータス'] || '';
-    const prevResult = item['結果'] || '';
-    item['ステータス'] = '完了';
-    item['結果'] = '不合格';
-    autoExpiredItems.push({ uid: item._uid, item, reason, prevStatus, prevResult });
-    toSync.push(item);
-  });
-  if (toSync.length > 0 && hasGasUrl()) syncAutoExpiredToSheet(toSync);
-}
-
-async function syncAutoExpiredToSheet(items) {
-  autoExpireSyncState = { total: items.length, done: 0, failed: 0, syncing: true };
-  renderWeeklyAutoExpiredBanner();
-  for (const item of items) {
-    try {
-      const res = await postGasUpdate(item);
-      const json = await res.json().catch(() => ({}));
-      if (json && json.success === false) autoExpireSyncState.failed++;
-    } catch (e) {
-      autoExpireSyncState.failed++;
+    const status = (item['ステータス'] || '').trim();
+    const notes = String(item['備考'] || '');
+    if (status === '完了' && /\[自動クローズ|自動終了/.test(notes)) {
+      const m = notes.match(/\[自動クローズ[^\]]*\]/);
+      autoExpiredItems.push({
+        uid: item._uid,
+        item,
+        reason: m ? m[0].replace(/^\[|\]$/g, '') : '30日超過 自動クローズ',
+        prevStatus: '書類結果待ち',
+        prevResult: '未定'
+      });
     }
-    autoExpireSyncState.done++;
-    renderWeeklyAutoExpiredBanner();
-    await new Promise(r => setTimeout(r, 150));
-  }
-  autoExpireSyncState.syncing = false;
-  renderWeeklyAutoExpiredBanner();
+  });
 }
 
 async function restoreAutoExpiredItem(uid) {
@@ -4439,15 +4487,19 @@ async function restoreAutoExpiredItem(uid) {
   const rec = autoExpiredItems[idx];
   rec.item['ステータス'] = rec.prevStatus || '書類結果待ち';
   rec.item['結果'] = rec.prevResult || '未定';
+  const curNotes = String(rec.item['備考'] || '');
+  if (!curNotes.includes('[自動クローズ除外]')) {
+    rec.item['備考'] = (curNotes ? curNotes + ' ' : '') + '[自動クローズ除外]';
+  }
   addAutoExpireExempt(getAutoExpireKey(rec.item));
   autoExpiredItems.splice(idx, 1);
   renderAll();
-  showToast(`↩️ 「${rec.item['オーディション名']}」を【${rec.item['ステータス']}】に戻しました（7日間自動更新対象外）`);
+  showToast(`↩️ 「${rec.item['オーディション名']}」を【${rec.item['ステータス']}】に復元しました（自動クローズ除外を保存）`);
   if (hasGasUrl()) {
     try {
       await postGasUpdate(rec.item);
     } catch (e) {
-      console.warn('Restore status error:', e);
+      showToast('❌ 復元の保存に失敗しました: ' + e.message);
     }
   }
 }
@@ -5126,8 +5178,22 @@ function renderWeeklyReport() {
 }
 
 // ============================================================
-// 自動同期ステータスバー & 自動検知レビュー (Inbox Drawer)
+// マルチソース自動同期ステータスバー & ゼロタッチ活動ログ / 要確認ドロワー
 // ============================================================
+function getSourceMeta(source) {
+  const s = String(source || 'gmail').toLowerCase();
+  const map = {
+    gmail: { label: '📧 Gmail', cls: 'gmail', group: 'gmail' },
+    gmail_sent: { label: '📤 送信済', cls: 'gmail_sent', group: 'gmail' },
+    gmail_draft: { label: '📝 下書き', cls: 'gmail_draft', group: 'gmail' },
+    calendar: { label: '📅 カレンダー', cls: 'calendar', group: 'calendar' },
+    agent_hub: { label: '🤖 Muse/Grok', cls: 'agent_hub', group: 'agent_hub' },
+    form: { label: '📋 フォーム', cls: 'form', group: 'form' },
+    auto_expire: { label: '🧹 自動クローズ', cls: 'auto_expire', group: 'auto_expire' }
+  };
+  return map[s] || { label: `📡 ${s}`, cls: 'gmail', group: s };
+}
+
 function formatSyncTime(isoStr) {
   if (!isoStr) return '未同期';
   const d = new Date(isoStr);
@@ -5137,6 +5203,35 @@ function formatSyncTime(isoStr) {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return sameDay ? `${hh}:${mm}` : `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function updateSourcePillsUI() {
+  const strip = document.getElementById('syncSourcesStrip');
+  if (!strip) return;
+  const srcs = syncStatusData.sources || {};
+  const keys = ['gmail', 'calendar', 'sales', 'agentHub', 'autoExpire'];
+
+  keys.forEach(k => {
+    const pill = strip.querySelector(`.sync-source-pill[data-src="${k}"]`);
+    if (!pill) return;
+    const dot = pill.querySelector('.src-dot');
+    const cnt = pill.querySelector('.src-count');
+    const info = srcs[k];
+    if (info && typeof info === 'object') {
+      const isActive = k === 'agentHub'
+        ? Boolean(info.configured || info.active)
+        : (info.active !== false);
+      if (dot) dot.className = `src-dot ${isActive ? 'active' : 'muted'}`;
+      const num = Number(info.count ?? info.closedCount ?? 0);
+      if (cnt) {
+        cnt.textContent = String(num);
+        cnt.classList.toggle('hidden', num <= 0);
+      }
+    } else {
+      if (dot) dot.className = `src-dot ${k === 'agentHub' ? 'muted' : (syncApiAvailable ? 'active' : 'muted')}`;
+      if (cnt) cnt.classList.add('hidden');
+    }
+  });
 }
 
 function updateSyncStatusBarUI() {
@@ -5151,7 +5246,7 @@ function updateSyncStatusBarUI() {
 
   if (syncBtn) syncBtn.disabled = isManualSyncing;
   if (syncIcon) syncIcon.classList.toggle('spinning', isManualSyncing);
-  if (syncLabel) syncLabel.textContent = isManualSyncing ? '同期中...' : 'メール/フォーム今すぐ同期';
+  if (syncLabel) syncLabel.textContent = isManualSyncing ? '全ソース同期中...' : '今すぐ全ソース同期';
 
   const pendingCount = Number(syncStatusData.pendingCount || inboxCounts.pending || 0);
   if (badgeEl) {
@@ -5162,11 +5257,13 @@ function updateSyncStatusBarUI() {
     inboxBtn.classList.toggle('has-pending', pendingCount > 0);
   }
 
+  updateSourcePillsUI();
+
   if (!dot || !textEl) return;
 
   if (isManualSyncing) {
     dot.className = 'sync-dot syncing';
-    textEl.textContent = 'メール・フォームを同期中...';
+    textEl.textContent = 'メール・カレンダー・営業・Agentを同期中...';
     if (subEl) subEl.textContent = '';
     return;
   }
@@ -5187,15 +5284,63 @@ function updateSyncStatusBarUI() {
 
   dot.className = pendingCount > 0 ? 'sync-dot pending' : 'sync-dot synced';
   const timeStr = formatSyncTime(syncStatusData.lastSyncedAt);
-  textEl.textContent = `最終同期: ${timeStr}（メール/フォーム）`;
+  const modeLabel = syncStatusData.autoSyncEnabled ? '自動更新ON' : '同期済';
+  textEl.textContent = `${modeLabel}（最終 ${timeStr}）`;
   if (subEl) {
-    const s = syncStatusData.lastSummary;
     const parts = [];
-    if (syncStatusData.autoSyncEnabled) parts.push('自動監視ON');
-    if (s && typeof s.emailsScanned === 'number') parts.push(`メール${s.emailsScanned}件確認`);
-    if (pendingCount > 0) parts.push(`未承認 ${pendingCount}件`);
-    subEl.textContent = parts.length ? `｜${parts.join('・')}` : '';
+    const appliedCnt = Number(syncStatusData.appliedCount || inboxCounts.applied || 0);
+    if (appliedCnt > 0) parts.push(`自動反映 ${appliedCnt}件`);
+    if (pendingCount > 0) parts.push(`要確認 ${pendingCount}件`);
+    else parts.push('要確認なし');
+    subEl.textContent = `｜${parts.join('・')}`;
   }
+}
+
+function renderDashboardAutoActivity() {
+  const card = document.getElementById('autoActivityCard');
+  const listEl = document.getElementById('autoActivityList');
+  if (!card || !listEl) return;
+
+  const items = Array.isArray(syncStatusData.recentApplied) ? syncStatusData.recentApplied : [];
+  if (items.length === 0) {
+    card.classList.add('hidden');
+    listEl.innerHTML = '';
+    return;
+  }
+
+  card.classList.remove('hidden');
+  listEl.innerHTML = items.slice(0, 6).map(item => {
+    const id = escapeHtml(item.id || '');
+    const srcMeta = getSourceMeta(item.source);
+    const isSales = item.targetSheet === 'sales_attack';
+    const targetBadge = isSales
+      ? '<span class="target-badge target-badge-sales">💼 営業アタック</span>'
+      : '<span class="target-badge target-badge-audition">🎬 オーディション</span>';
+    const mainName = isSales
+      ? (item.companyName || item.auditionName || '（営業先）')
+      : (item.auditionName || '（案件）');
+    const talentChip = (!isSales && item.talentName)
+      ? `<span class="talent-badge-sm" style="background:${talentColor(item.talentName)}">${escapeHtml(item.talentName)}</span>`
+      : '';
+    const diffSummary = item.summary || (item.status ? `ステータス: ${item.status}` : '自動更新済');
+    const undoBtn = item.revertible !== false && id
+      ? `<button type="button" class="btn-undo-auto" onclick="handleInboxDecision('${id}', 'revert')" title="この自動反映を取り消して元に戻す">↩️ 取り消し</button>`
+      : '';
+
+    return `<div class="auto-activity-item">
+      <div class="auto-activity-main">
+        ${targetBadge}
+        <span class="inbox-source-badge inbox-source-${srcMeta.cls}">${srcMeta.label}</span>
+        ${talentChip}
+        <span class="auto-activity-title">${escapeHtml(mainName)}</span>
+        <span class="auto-activity-diff">— ${escapeHtml(diffSummary)}</span>
+      </div>
+      <div class="auto-activity-right">
+        <span class="auto-activity-time">${escapeHtml(formatSyncTime(item.detectedAt || item.processedAt))}</span>
+        ${undoBtn}
+      </div>
+    </div>`;
+  }).join('');
 }
 
 async function loadSyncStatusAndInbox() {
@@ -5213,18 +5358,25 @@ async function loadSyncStatusAndInbox() {
       syncStatusData = {
         lastSyncedAt: json.lastSyncedAt || null,
         autoSyncEnabled: Boolean(json.autoSyncEnabled),
+        autoApplyMode: json.autoApplyMode || 'smart',
         pendingCount: Number(json.pendingCount || 0),
         appliedCount: Number(json.appliedCount || 0),
         dismissedCount: Number(json.dismissedCount || 0),
-        lastSummary: json.lastSummary || null
+        expiredCount: Number(json.expiredCount || (json.sources && json.sources.autoExpire && json.sources.autoExpire.closedCount) || 0),
+        lastSummary: json.lastSummary || null,
+        sources: json.sources || null,
+        recentApplied: Array.isArray(json.recentApplied) ? json.recentApplied : []
       };
       inboxCounts = {
         pending: syncStatusData.pendingCount,
         applied: syncStatusData.appliedCount,
-        dismissed: syncStatusData.dismissedCount
+        dismissed: syncStatusData.dismissedCount,
+        expired: syncStatusData.expiredCount
       };
       updateInboxTabCountsUI();
       updateSyncStatusBarUI();
+      renderDashboardAutoActivity();
+      renderSalesAutoBar();
       if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
         loadInboxItems(inboxTab);
       }
@@ -5241,9 +5393,11 @@ async function loadSyncStatusAndInbox() {
 function updateInboxTabCountsUI() {
   const elP = document.getElementById('inboxCountPending');
   const elA = document.getElementById('inboxCountApplied');
+  const elE = document.getElementById('inboxCountExpired');
   const elD = document.getElementById('inboxCountDismissed');
   if (elP) elP.textContent = String(inboxCounts.pending || 0);
   if (elA) elA.textContent = String(inboxCounts.applied || 0);
+  if (elE) elE.textContent = String(inboxCounts.expired || 0);
   if (elD) elD.textContent = String(inboxCounts.dismissed || 0);
 }
 
@@ -5254,7 +5408,7 @@ async function loadInboxItems(status = inboxTab) {
     return;
   }
   if (bodyEl) {
-    bodyEl.innerHTML = '<div class="empty-state"><div class="empty-icon">⏳</div><p>自動検知キューを読み込み中...</p></div>';
+    bodyEl.innerHTML = '<div class="empty-state"><div class="empty-icon">⏳</div><p>自動アップデート履歴を読み込み中...</p></div>';
   }
   if (!hasGasUrl()) {
     syncApiAvailable = false;
@@ -5263,7 +5417,8 @@ async function loadInboxItems(status = inboxTab) {
   }
 
   try {
-    const url = withToken(`${GAS_WEBAPP_URL}?action=inbox&status=${encodeURIComponent(status)}`);
+    const reqStatus = status === 'expired' ? 'expired' : status;
+    const url = withToken(`${GAS_WEBAPP_URL}?action=inbox&status=${encodeURIComponent(reqStatus)}`);
     const json = await fetchWithTimeout(url, {}, 10000);
     if (json && json.success === true && Array.isArray(json.items)) {
       syncApiAvailable = true;
@@ -5272,9 +5427,12 @@ async function loadInboxItems(status = inboxTab) {
         inboxCounts = {
           pending: Number(json.counts.pending || 0),
           applied: Number(json.counts.applied || 0),
-          dismissed: Number(json.counts.dismissed || 0)
+          dismissed: Number(json.counts.dismissed || 0),
+          expired: Number(json.counts.expired || inboxCounts.expired || 0)
         };
         syncStatusData.pendingCount = inboxCounts.pending;
+        syncStatusData.appliedCount = inboxCounts.applied;
+        syncStatusData.expiredCount = inboxCounts.expired;
       } else if (status === 'pending') {
         inboxCounts.pending = inboxItems.length;
         syncStatusData.pendingCount = inboxItems.length;
@@ -5350,7 +5508,7 @@ async function triggerManualSync(days = 7) {
           pending: Number(json.pendingAdded || 0)
         };
         const scopePrefix = syncDays > 7 ? `過去${syncDays}日間の` : '';
-        summaryMsg = `🔄 ${scopePrefix}同期完了（メール${json.emailsScanned || 0}件確認・新規検知${json.pendingAdded || 0}件・自動反映${json.autoApplied || 0}件）`;
+        summaryMsg = `🔄 ${scopePrefix}全ソース同期完了（自動反映 ${json.autoApplied || 0}件・要確認追加 ${json.pendingAdded || 0}件）`;
       }
     } catch (e) {
       // 未デプロイ時はシート再読込のみにフォールバック
@@ -5365,20 +5523,89 @@ async function triggerManualSync(days = 7) {
   if (!syncedViaApi && syncApiAvailable === null) {
     syncApiAvailable = false;
   }
-  updateInboxTabCountsUI();
-  updateSyncStatusBarUI();
 
   if (syncedViaApi) {
     showToast(summaryMsg);
+    await loadSyncStatusAndInbox();
     if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
       loadInboxItems(inboxTab);
     }
   } else {
+    updateInboxTabCountsUI();
+    updateSyncStatusBarUI();
     showToast('🔄 スプレッドシートの最新データを再読込しました');
   }
 }
 
-function openInboxDrawer() {
+async function triggerAutoExpireNow() {
+  if (!hasGasUrl()) {
+    showToast('⚠️ GAS WebApp URL が未設定です');
+    return;
+  }
+  const btn = document.getElementById('btnExpireNow');
+  if (btn) btn.disabled = true;
+
+  try {
+    showToast('🔍 30日以上期限を過ぎた未完了案件を確認中...');
+    const dryJson = await fetchWithTimeout(GAS_WEBAPP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ token: API_TOKEN, mode: 'expire_now', days: 30, dryRun: true })
+    }, 20000);
+
+    if (!dryJson || dryJson.success !== true || typeof dryJson.closedCount !== 'number') {
+      showToast('ℹ️ 30日超過自動クローズAPIはGAS更新デプロイ後に有効になります');
+      return;
+    }
+
+    if (dryJson.closedCount === 0) {
+      showToast('✨ 30日超過の整理対象案件はありませんでした');
+      return;
+    }
+
+    const samples = (dryJson.items || []).slice(0, 4).map(it =>
+      `・${it.talentName || ''}：${it.auditionName || ''}`
+    ).join('\n');
+    const confirmMsg = `期限・AD日・更新日から30日以上経過した未完了案件が ${dryJson.closedCount}件 見つかりました。\n\n${samples}${dryJson.closedCount > 4 ? `\n…ほか ${dryJson.closedCount - 4}件` : ''}\n\nこれらを「完了／不合格」に自動クローズし、仮カレンダー予定を整理しますか？（後から1クリックで復元できます）`;
+    if (!window.confirm(confirmMsg)) return;
+
+    const runJson = await fetchWithTimeout(GAS_WEBAPP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ token: API_TOKEN, mode: 'expire_now', days: 30, dryRun: false })
+    }, 30000);
+
+    if (!runJson || !runJson.success) {
+      throw new Error((runJson && runJson.error) || '自動クローズの実行に失敗しました');
+    }
+
+    const calNote = runJson.calendarCleaned > 0 ? `（📅 仮予定 ${runJson.calendarCleaned}件削除）` : '';
+    showToast(`🧹 ${runJson.closedCount}件を自動クローズしました${calNote}`);
+    await reloadSheetData();
+    loadCalendarData();
+    await loadSyncStatusAndInbox();
+    if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
+      loadInboxItems(inboxTab);
+    }
+  } catch (err) {
+    showToast('❌ 自動クローズエラー: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openInboxDrawer(tab, sourceFilter) {
+  const chosenTab = tab || (Number(inboxCounts.pending || 0) > 0 ? 'pending' : 'applied');
+  inboxTab = chosenTab;
+  inboxSourceFilter = sourceFilter || 'all';
+
+  document.querySelectorAll('#inboxTabs .inbox-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.inboxTab === inboxTab);
+  });
+  document.querySelectorAll('#inboxSourceFilters .inbox-src-chip').forEach(chip => {
+    chip.classList.toggle('active', chip.dataset.inboxSrc === inboxSourceFilter);
+  });
+
   document.getElementById('syncInboxOverlay')?.classList.add('show');
   document.getElementById('syncInboxDrawer')?.classList.add('show');
   document.body.style.overflow = 'hidden';
@@ -5413,6 +5640,21 @@ function setInboxTab(tab) {
   loadInboxItems(tab);
 }
 
+function setInboxSourceFilter(src) {
+  inboxSourceFilter = src || 'all';
+  document.querySelectorAll('#inboxSourceFilters .inbox-src-chip').forEach(chip => {
+    chip.classList.toggle('active', chip.dataset.inboxSrc === inboxSourceFilter);
+  });
+  renderInboxDrawer();
+}
+
+function matchesInboxSourceFilter(item, filterVal) {
+  if (!filterVal || filterVal === 'all') return true;
+  if (filterVal === 'sales') return item.targetSheet === 'sales_attack';
+  const meta = getSourceMeta(item.source);
+  return meta.group === filterVal || String(item.source || '').toLowerCase() === filterVal;
+}
+
 function renderInboxDrawer() {
   const bodyEl = document.getElementById('inboxList');
   const approveAllBtn = document.getElementById('btnApproveAllInbox');
@@ -5422,9 +5664,8 @@ function renderInboxDrawer() {
     if (approveAllBtn) approveAllBtn.classList.add('hidden');
     bodyEl.innerHTML = `
       <div class="inbox-standby-card">
-        <h3>📡 自動検知キューは待機中です</h3>
-        <p>GASバックエンドの更新デプロイ後に、Gmailのオーディション打診・合否メールおよびGoogleフォームからの入力が自動でここへ届き、1クリックで承認・上書き反映できるようになります。</p>
-        <p>今すぐ案件を登録したい場合は、テキスト貼り付け自動入力（重複チェック付き）をご利用いただけます。</p>
+        <h3>📡 自動アップデートキューは待機中です</h3>
+        <p>GASバックエンドの更新デプロイ後に、Gmail・カレンダー・営業・Muse/Grok・フォーム・30日自動クローズの履歴がここにリアルタイム集約され、1クリックで取り消し・承認できるようになります。</p>
         <div>
           <button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDrawer();openAddModal('paste');">🪄 テキスト貼り付けで案件登録</button>
         </div>
@@ -5433,78 +5674,113 @@ function renderInboxDrawer() {
     return;
   }
 
-  const list = Array.isArray(inboxItems) ? inboxItems : [];
+  const rawList = Array.isArray(inboxItems) ? inboxItems : [];
+  const list = rawList.filter(it => matchesInboxSourceFilter(it, inboxSourceFilter));
+
   if (approveAllBtn) {
     approveAllBtn.classList.toggle('hidden', inboxTab !== 'pending' || list.length < 2);
   }
 
   if (list.length === 0) {
     const emptyMsg = inboxTab === 'pending'
-      ? '未承認の自動検知アイテムはありません'
+      ? '要確認アイテムはありません（高信頼の更新は自動反映されています）'
       : inboxTab === 'applied'
-        ? '反映済の自動検知ログはまだありません'
-        : '却下済のアイテムはありません';
+        ? '該当する自動反映履歴はありません'
+        : inboxTab === 'expired'
+          ? '30日超過で自動クローズされた案件はありません'
+          : '却下済のアイテムはありません';
     bodyEl.innerHTML = `<div class="empty-state"><div class="empty-icon">✨</div><p>${escapeHtml(emptyMsg)}</p></div>`;
     return;
   }
 
   bodyEl.innerHTML = list.map(item => {
     const id = escapeHtml(item.id || '');
-    const source = item.source === 'form' ? 'form' : 'gmail';
-    const sourceLabel = source === 'form' ? '📝 フォーム' : '📧 Gmail';
+    const srcMeta = getSourceMeta(item.source);
+    const isSales = item.targetSheet === 'sales_attack';
+    const isExpire = String(item.source || '').toLowerCase() === 'auto_expire' || inboxTab === 'expired';
     const resStr = String(item.result || '');
     const isFail = /^(不合格|落選|辞退|見送り)/.test(resStr);
     const isPass = resStr === '合格' || item.status === '受注';
-    const typeLabel = item.changeType === 'result'
-      ? (isFail ? '🚨 不合格/辞退通知' : isPass ? '🎉 合格通知' : '🎯 選考結果')
-      : item.changeType === 'update' ? '🔄 進捗更新' : '🆕 新規打診';
+    const typeLabel = isExpire
+      ? '🧹 30日超過クローズ'
+      : item.changeType === 'result'
+        ? (isFail ? '🚨 不合格/辞退通知' : isPass ? '🎉 合格通知' : '🎯 選考結果')
+        : item.changeType === 'update' ? '🔄 自動更新' : '🆕 新規追加';
     const typeCls = isFail ? 'type-result-fail' : isPass ? 'type-result-pass' : '';
     const confStr = item.confidence ? `信頼度 ${escapeHtml(String(item.confidence))}` : '';
     const reviewSt = item.reviewStatus || inboxTab;
-    const cardCls = reviewSt === 'applied' ? 'status-applied' : reviewSt === 'dismissed' ? 'status-dismissed' : '';
+    const cardCls = isExpire ? 'status-expired'
+      : reviewSt === 'applied' ? 'status-applied'
+      : reviewSt === 'dismissed' ? 'status-dismissed' : '';
 
-    const localDups = !item.matchedAuditionId ? findDuplicateAuditions(item.talentName, item.auditionName) : [];
-    const matchedId = item.matchedAuditionId || (localDups[0] ? localDups[0].ID : '');
-    const existingSnap = item.existingSnapshot || (matchedId ? allData.find(d => String(d.ID) === String(matchedId)) : null);
-    const prevStatus = existingSnap ? (existingSnap.status || existingSnap['ステータス'] || '') : '';
+    const targetBadge = isSales
+      ? '<span class="target-badge target-badge-sales">💼 営業アタック</span>'
+      : '<span class="target-badge target-badge-audition">🎬 オーディション</span>';
+
+    const displayTitle = isSales
+      ? (item.companyName || item.auditionName || '（営業先未設定）')
+      : (item.auditionName || '（案件名未設定）');
+
+    const localDups = (!isSales && !item.matchedAuditionId) ? findDuplicateAuditions(item.talentName, item.auditionName) : [];
+    const matchedId = item.matchedAuditionId || item.appliedRowId || (localDups[0] ? localDups[0].ID : '');
+    const existingSnap = item.beforeSnapshot || item.existingSnapshot || (!isSales && matchedId ? allData.find(d => String(d.ID) === String(matchedId)) : null);
+    const prevStatus = existingSnap ? (existingSnap.status || existingSnap['ステータス'] || existingSnap['アタックステータス'] || '') : '';
     const diffText = prevStatus && item.status && prevStatus !== item.status
       ? `（${escapeHtml(prevStatus)} → ${escapeHtml(item.status)}）`
       : '';
 
     const matchHtml = matchedId
-      ? `<div class="inbox-match-bar is-update"><span>🔗 既存案件 #${escapeHtml(matchedId)} を上書き更新${diffText}</span><span>重複なし</span></div>`
-      : `<div class="inbox-match-bar is-create"><span>✨ 新規案件として登録</span><span>Upsert保護</span></div>`;
+      ? `<div class="inbox-match-bar is-update"><span>🔗 ${isSales ? '既存営業先' : '既存案件'} #${escapeHtml(matchedId)} を${reviewSt === 'applied' ? '上書き反映済' : '上書き更新'}${diffText}</span><span>重複なし</span></div>`
+      : `<div class="inbox-match-bar is-create"><span>✨ ${isSales ? '新規営業先' : '新規案件'}として${reviewSt === 'applied' ? '自動登録済' : '登録'}</span><span>Upsert保護</span></div>`;
+
+    const fieldsHtml = isSales
+      ? `<div class="inbox-fields-grid">
+          <div><span class="inbox-field-lbl">社名:</span>${escapeHtml(item.companyName || '-')}</div>
+          <div><span class="inbox-field-lbl">ステータス:</span>${escapeHtml(item.status || '-')}</div>
+          <div><span class="inbox-field-lbl">提案タレント:</span>${escapeHtml(item.talentName || '-')}</div>
+          <div><span class="inbox-field-lbl">次回アクション:</span>${escapeHtml(item.nextAction || item.action || '-')}</div>
+        </div>`
+      : `<div class="inbox-fields-grid">
+          <div><span class="inbox-field-lbl">ステータス:</span>${escapeHtml(item.status || '-')}</div>
+          <div><span class="inbox-field-lbl">結果:</span>${escapeHtml(item.result || '未定')}</div>
+          <div><span class="inbox-field-lbl">締切:</span>${escapeHtml(formatInboxDateValue(item.deadline))}</div>
+          <div><span class="inbox-field-lbl">AD日:</span>${escapeHtml(formatInboxDateValue(item.auditionDate))}</div>
+          ${(item.nextAction || item.action) ? `<div style="grid-column:1/-1"><span class="inbox-field-lbl">次アクション:</span>${escapeHtml(item.nextAction || item.action)}</div>` : ''}
+        </div>`;
 
     const snippetText = item.rawSnippet || item.summary || '';
-    const actionBtns = reviewSt === 'pending'
-      ? `<div class="inbox-card-actions">
-          <button type="button" class="btn btn-secondary btn-xs" onclick="handleInboxDecision('${id}', 'dismiss')">✕ 却下</button>
-          <button type="button" class="btn btn-secondary btn-xs" onclick="openInboxItemInEditModal('${id}')">✏️ 編集して反映</button>
-          <button type="button" class="btn btn-primary btn-xs" onclick="handleInboxDecision('${id}', 'approve')">✅ 承認して反映</button>
-        </div>`
-      : '';
+    let actionBtns = '';
+    if (reviewSt === 'pending') {
+      const editBtn = !isSales
+        ? `<button type="button" class="btn btn-secondary btn-xs" onclick="openInboxItemInEditModal('${id}')">✏️ 編集して反映</button>`
+        : '';
+      actionBtns = `<div class="inbox-card-actions">
+        <button type="button" class="btn btn-secondary btn-xs" onclick="handleInboxDecision('${id}', 'dismiss')">✕ 却下</button>
+        ${editBtn}
+        <button type="button" class="btn btn-primary btn-xs" onclick="handleInboxDecision('${id}', 'approve')">✅ 承認して反映</button>
+      </div>`;
+    } else if ((reviewSt === 'applied' || isExpire) && item.revertible !== false && id) {
+      actionBtns = `<div class="inbox-card-actions">
+        <button type="button" class="btn-undo-auto" onclick="handleInboxDecision('${id}', 'revert')">${isExpire ? '↩️ クローズを取り消して復元' : '↩️ 自動反映を取り消す'}</button>
+      </div>`;
+    }
 
     return `<div class="inbox-card ${cardCls}">
       <div class="inbox-card-top">
         <div class="inbox-badges">
-          <span class="inbox-source-badge inbox-source-${source}">${sourceLabel}</span>
+          ${targetBadge}
+          <span class="inbox-source-badge inbox-source-${srcMeta.cls}">${srcMeta.label}</span>
           <span class="inbox-type-badge ${typeCls}">${typeLabel}</span>
           ${confStr ? `<span class="inbox-confidence">${confStr}</span>` : ''}
         </div>
-        <span class="inbox-time">${escapeHtml(formatSyncTime(item.detectedAt))}</span>
+        <span class="inbox-time">${escapeHtml(formatSyncTime(item.detectedAt || item.processedAt))}</span>
       </div>
       ${matchHtml}
       <div class="inbox-card-heading">
-        ${item.talentName ? `<span class="talent-badge-sm" style="background:${talentColor(item.talentName)}">${escapeHtml(item.talentName)}</span>` : ''}
-        <span class="inbox-card-title">${escapeHtml(item.auditionName || '（案件名未設定）')}</span>
+        ${(!isSales && item.talentName) ? `<span class="talent-badge-sm" style="background:${talentColor(item.talentName)}">${escapeHtml(item.talentName)}</span>` : ''}
+        <span class="inbox-card-title">${escapeHtml(displayTitle)}</span>
       </div>
-      <div class="inbox-fields-grid">
-        <div><span class="inbox-field-lbl">ステータス:</span>${escapeHtml(item.status || '-')}</div>
-        <div><span class="inbox-field-lbl">結果:</span>${escapeHtml(item.result || '未定')}</div>
-        <div><span class="inbox-field-lbl">締切:</span>${escapeHtml(formatInboxDateValue(item.deadline))}</div>
-        <div><span class="inbox-field-lbl">AD日:</span>${escapeHtml(formatInboxDateValue(item.auditionDate))}</div>
-        ${(item.nextAction || item.action) ? `<div style="grid-column:1/-1"><span class="inbox-field-lbl">次アクション:</span>${escapeHtml(item.nextAction || item.action)}</div>` : ''}
-      </div>
+      ${fieldsHtml}
       ${(item.emailSubject || snippetText) ? `<div class="inbox-snippet">
         ${item.emailSubject ? `<div class="inbox-snippet-subject">件名: ${escapeHtml(item.emailSubject)}</div>` : ''}
         <div>${escapeHtml(snippetText)}</div>
@@ -5533,14 +5809,20 @@ async function handleInboxDecision(inboxId, decision) {
     }
     if (decision === 'approve') {
       const calMsg = json.calendarCleaned > 0 ? `（📅 仮予定 ${json.calendarCleaned}件を自動削除）` : '';
-      showToast(`✅ 自動検知アイテムを承認・反映しました！${calMsg}`);
+      showToast(`✅ アイテムを承認・反映しました！${calMsg}`);
+      await reloadSheetData();
+      loadCalendarData();
+    } else if (decision === 'revert') {
+      showToast('↩️ 自動反映を取り消し、元の状態に復元しました！');
       await reloadSheetData();
       loadCalendarData();
     } else {
-      showToast('🗑️ 自動検知アイテムを却下しました');
+      showToast('🗑️ アイテムを却下しました');
     }
-    await loadInboxItems(inboxTab);
-    loadSyncStatusAndInbox();
+    await loadSyncStatusAndInbox();
+    if (document.getElementById('syncInboxDrawer')?.classList.contains('show')) {
+      await loadInboxItems(inboxTab);
+    }
   } catch (err) {
     showToast('❌ エラー: ' + err.message);
   }
